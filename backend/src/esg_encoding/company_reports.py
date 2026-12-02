@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Tuple
 
 import numpy as np
 
+from .embedding_settings import embedding_artifact_matches, get_embedding_artifact_identity
 from .file_manager import file_manager
 from .models import DocumentContent, ReportContent, TextSegment
 from .retrieval.metric_corpus import (
@@ -104,6 +105,8 @@ def build_company_report_content(
             artifacts = file_manager.load_report_artifacts(file_id)
         if not artifacts:
             raise ValueError(f"Report artifacts are missing for {file_id}")
+        if not embedding_artifact_matches(artifacts.get("embedding_model")):
+            raise ValueError(f"Report {file_id} uses incompatible embeddings. Reprocess it before company analysis.")
         try:
             content_revisions.append(
                 max(1, int(artifacts.get("content_revision", 1) or 1))
@@ -199,6 +202,7 @@ def build_company_report_content(
         "_semantic_retrieval_embedding_cache",
         (embedding_segments, embedding_matrix),
     )
+    object.__setattr__(report, "_embedding_model", get_embedding_artifact_identity())
     if complete_metric_corpus and len(metric_corpora) == len(requested_ids):
         combined_metric_corpus = combine_metric_retrieval_corpora(
             metric_corpora,

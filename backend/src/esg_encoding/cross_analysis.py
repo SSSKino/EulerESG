@@ -22,7 +22,7 @@ from .retrieval.hipporag.settings import (
 from .retrieval.hipporag.retriever import HippoRAGRetriever
 from .retrieval.reranker import rerank_segment_ids
 from .shared_embedding_model import encode_query_texts, get_shared_embedding_model
-from .embedding_settings import get_configured_embedding_model_name
+from .embedding_settings import embedding_artifact_matches, get_configured_embedding_model_name
 from .models import ReportContent, DocumentContent, TextSegment, ProcessingConfig
 from .cross_analysis_models import (
     CrossAnalysisReport,
@@ -415,7 +415,7 @@ def get_embedding_model():
         hf_home=cache_folder,
         trust_remote_code=True,
     )
-    _model_id = explicit_path or repo_id
+    _model_id = repo_id
     return _model
 
 
@@ -431,6 +431,7 @@ class ReportArtifacts:
     segment_ids: List[str]
     embeddings: np.ndarray  # normalized float32 (N,D)
     extraction_diagnostics: Optional[Dict] = None
+    embedding_model: str = ""
 
 
 _artifact_cache: Dict[str, ReportArtifacts] = {}
@@ -460,9 +461,13 @@ def load_artifacts(file_id: str) -> ReportArtifacts:
     emb_norm = emb / norms
 
     extraction_diagnostics: Dict = {}
+    stored_model = npz.get("embedding_model")
+    embedding_model = str(stored_model.item()) if stored_model is not None else ""
     if meta_path.exists():
         try:
             artifact_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if stored_model is None:
+                embedding_model = str(artifact_meta.get("embedding_model") or "")
             raw_diagnostics = artifact_meta.get("extraction_diagnostics")
             if isinstance(raw_diagnostics, dict):
                 extraction_diagnostics = dict(raw_diagnostics)
@@ -489,6 +494,7 @@ def load_artifacts(file_id: str) -> ReportArtifacts:
         segment_ids=seg_ids,
         embeddings=emb_norm,
         extraction_diagnostics=extraction_diagnostics,
+        embedding_model=embedding_model,
     )
     _artifact_cache[file_id] = art
     return art
@@ -904,11 +910,16 @@ def topn_segments(
 
     # Vector similarity for all segments
     qvec_pack = query_pack_vec or query_pack
-    sims_all = _compute_vector_sims(art, qvec_pack)
+    use_dense = embedding_artifact_matches(art.embedding_model)
+    if use_dense:
+        sims_all = _compute_vector_sims(art, qvec_pack)
+    else:
+        logger.warning("[CrossAnalysis] Skipping incompatible document embeddings; using text retrieval.")
+        sims_all = np.zeros(len(art.segment_ids), dtype=np.float32)
 
     # Vector candidates
     top_n_vec = int(os.getenv('CROSS_VEC_TOPN', str(top_n)) or str(top_n))
-    idx_ranked = np.argsort(-sims_all)[: min(len(sims_all), top_n_vec)]
+    idx_ranked = np.argsort(-sims_all)[: min(len(sims_all), top_n_vec)] if use_dense else []
     vec_ranked_ids = [art.segment_ids[int(i)] for i in idx_ranked]
 
     # Vector score map (clamped)

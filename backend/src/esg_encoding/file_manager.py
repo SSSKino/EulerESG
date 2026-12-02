@@ -818,7 +818,9 @@ class FileManager:
             ):
                 raise ValueError("Metric corpus canonical segment digest mismatch")
             stored_model = str(manifest.get("embedding_model") or "")
-            if expected_model and stored_model and stored_model != str(expected_model):
+            if expected_model and stored_model != expected_model and (
+                stored_model or expected_model.startswith("qianwen:")
+            ):
                 raise ValueError("Metric corpus embedding model mismatch")
 
             corpus_name = str(manifest.get("corpus_file") or "")
@@ -989,7 +991,13 @@ class FileManager:
         else:
             seg_ids = [e.segment_id for e in emb_objs]
             emb_matrix = np.asarray([e.embedding for e in emb_objs], dtype=np.float32) if emb_objs else np.zeros((0, 0), dtype=np.float32)
-        np.savez_compressed(emb_path, embeddings=emb_matrix, segment_ids=np.array(seg_ids, dtype=object))
+        embedding_model = str(getattr(report_content, "_embedding_model", "") or "")
+        np.savez_compressed(
+            emb_path,
+            embeddings=emb_matrix,
+            segment_ids=np.array(seg_ids, dtype=object),
+            embedding_model=np.asarray(embedding_model),
+        )
 
         # 3) meta
         extraction_diagnostics = _json_safe_extraction_diagnostics(
@@ -1006,6 +1014,7 @@ class FileManager:
                 getattr(report_content.document_content, "content_revision", 1) or 1
             ),
             "embedding_dim": int(emb_matrix.shape[1]) if emb_matrix.ndim == 2 and emb_matrix.size else 0,
+            "embedding_model": embedding_model,
             "segment_count": int(len(segments)),
             "embedding_count": int(len(seg_ids)),
             "saved_at": datetime.now().isoformat(),
@@ -1123,12 +1132,16 @@ class FileManager:
             seg_ids = [str(x) for x in (seg_ids.tolist() if seg_ids is not None else [])]
 
             content_revision = 1
+            stored_model = data.get("embedding_model")
+            embedding_model = str(stored_model.item()) if stored_model is not None else ""
             extraction_diagnostics = _json_safe_extraction_diagnostics(
                 info.get("extraction_diagnostics")
             )
             if meta_path.exists():
                 try:
                     artifact_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if stored_model is None:
+                        embedding_model = str(artifact_meta.get("embedding_model") or "")
                     content_revision = max(
                         1,
                         int(artifact_meta.get("content_revision", 1) or 1),
@@ -1144,6 +1157,7 @@ class FileManager:
                 "segments": segments,
                 "embedding_matrix": emb_matrix,
                 "embedding_segment_ids": seg_ids,
+                "embedding_model": embedding_model,
                 "content_revision": content_revision,
                 "extraction_diagnostics": extraction_diagnostics,
                 "segments_path": str(seg_path),

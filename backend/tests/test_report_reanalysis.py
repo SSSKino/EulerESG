@@ -156,6 +156,29 @@ class ReportReanalysisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.status_code, 409)
         get_executor.assert_not_called()
 
+    async def test_embedding_model_mismatch_returns_conflict_before_analysis(self):
+        artifacts = _valid_artifacts()
+        artifacts["embedding_model"] = "microsoft/harrier-oss-v1-0.6b"
+        artifacts["embedding_matrix"] = np.eye(2, 1024, dtype=np.float32)
+        with (
+            patch.dict("os.environ", {
+                "EMBEDDING_PROVIDER": "qianwen",
+                "QIANWEN_EMBEDDING_DIMENSIONS": "1024",
+            }),
+            patch.dict(report_service.system_components, {
+                "config": SimpleNamespace(embedding_model="text-embedding-v4"),
+            }),
+            patch.object(report_service.file_manager, "get_file_info", return_value=dict(self.file_info)),
+            patch.object(report_service.file_manager, "load_report_artifacts", return_value=artifacts),
+            patch.object(report_service, "get_report_job_executor") as get_executor,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await report_service.reanalyze_report("report-1", user_id=7)
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn("different model", raised.exception.detail)
+        get_executor.assert_not_called()
+
     async def test_reprocess_rejects_an_active_reanalysis_job(self):
         active = report_jobs.create_report_job(
             file_id="report-1",

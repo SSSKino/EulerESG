@@ -11,7 +11,11 @@ from huggingface_hub import snapshot_download
 from esg_encoding.embedding_settings import (
     get_configured_embedding_model_name,
     get_configured_rerank_model_name,
+    get_embedding_provider,
+    get_qianwen_embedding_dimensions,
+    get_rerank_provider,
 )
+from esg_encoding.qianwen_models import require_qianwen_api_key
 from esg_encoding.shared_embedding_model import prefer_local_model
 from esg_encoding.retrieval.hipporag.settings import (
     HippoRAGSettings,
@@ -72,10 +76,18 @@ def main() -> int:
     hf_home = os.getenv("HF_HOME", "/root/.cache/huggingface")
     Path(hf_home).mkdir(parents=True, exist_ok=True)
     allow_online = _env_bool("HF_ALLOW_ONLINE", True)
-    model_ids = {
-        get_configured_embedding_model_name(),
-        get_configured_rerank_model_name(),
-    }
+    embedding_provider = get_embedding_provider()
+    rerank_provider = get_rerank_provider()
+    model_ids = set()
+    if embedding_provider == "local":
+        model_ids.add(get_configured_embedding_model_name())
+    else:
+        get_qianwen_embedding_dimensions(get_configured_embedding_model_name())
+    if rerank_provider == "local":
+        model_ids.add(get_configured_rerank_model_name())
+    if "qianwen" in {embedding_provider, rerank_provider}:
+        require_qianwen_api_key()
+        print("[BackendModelPreflight] Qianwen model settings validated", flush=True)
     hippo_settings = HippoRAGSettings()
     if hippo_settings.enabled:
         hippo_model = resolve_hipporag_embedding_model_name(hippo_settings)

@@ -9,7 +9,8 @@ from typing import Callable, Dict, List, Sequence, Tuple
 import numpy as np
 
 from .hipporag.settings import HippoRAGSettings
-from ..embedding_settings import get_configured_rerank_model_dtype
+from ..embedding_settings import get_configured_rerank_model_dtype, get_rerank_provider
+from ..qianwen_models import QianwenModelError, QianwenReranker
 from ..shared_embedding_model import encode_query_texts, get_shared_embedding_model, prefer_local_model
 
 logger = logging.getLogger(__name__)
@@ -264,6 +265,7 @@ class _DenseEmbeddingReranker:
             hf_home=os.getenv("HF_HOME", "/root/.cache/huggingface"),
             trust_remote_code=True,
             dtype_env_key="RERANK_MODEL_DTYPE",
+            local_only=True,
         )
 
     @staticmethod
@@ -445,6 +447,9 @@ def get_reranker(settings: HippoRAGSettings):
     if not getattr(settings, "rerank_enabled", False):
         return None
 
+    if get_rerank_provider() == "qianwen":
+        return QianwenReranker()
+
     rerank_mode = str(os.getenv("LOCAL_RERANKER_MODE", "") or "").strip().lower()
     rerank_dtype = get_configured_rerank_model_dtype("float16" if bool(settings.rerank_use_fp16) else "float32")
     key = (settings.rerank_model_name_or_path, settings.rerank_device, bool(settings.rerank_use_fp16), rerank_mode, rerank_dtype)
@@ -502,7 +507,7 @@ def rerank_segment_ids(
 
     pairs = [[query, p] for p in passages]
 
-    bs = max(1, int(settings.rerank_batch_size))
+    bs = len(pairs) if isinstance(rr, QianwenReranker) else max(1, int(settings.rerank_batch_size))
     t0 = time.time()
 
     scores: List[float] = []
@@ -512,6 +517,9 @@ def rerank_segment_ids(
             s = rr.compute_score(chunk, normalize=True)
         except TypeError:
             s = rr.compute_score(chunk)
+        except QianwenModelError as exc:
+            logger.warning(f"[Rerank] Qianwen request failed, preserving input order: {exc}")
+            return scored
         scores.extend([max(0.0, min(1.0, float(x))) for x in s])
 
     reranked = [(sid, float(rs)) for (sid, _), rs in zip(head, scores)]

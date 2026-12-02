@@ -17,12 +17,14 @@ from sentence_transformers import SentenceTransformer
 
 from .embedding_settings import (
     DEFAULT_EMBEDDING_MODEL_NAME,
+    get_embedding_provider,
     get_configured_embedding_model_name,
     get_configured_embedding_model_dtype,
     get_configured_rerank_model_dtype,
     get_embedding_query_prompt,
     should_instruction_prompt_queries,
 )
+from .qianwen_models import QianwenEmbedding
 
 
 
@@ -147,7 +149,7 @@ _lock = threading.Lock()
 _cached_models: Dict[Tuple[str, str, str, str, bool], SentenceTransformer] = {}
 
 
-def encode_query_texts(model: SentenceTransformer, texts, *, model_name_or_path: str | None = None, **kwargs):
+def encode_query_texts(model: SentenceTransformer | QianwenEmbedding, texts, *, model_name_or_path: str | None = None, **kwargs):
     """Encode retrieval queries with the configured query instruction when needed.
 
     Document/passages should keep using model.encode(...) directly. This helper is
@@ -317,7 +319,10 @@ def get_shared_embedding_model(
     explicit_local_path: str | None = None,
     trust_remote_code: bool = True,
     dtype_env_key: str = "EMBEDDING_MODEL_DTYPE",
-) -> SentenceTransformer:
+    local_only: bool = False,
+) -> SentenceTransformer | QianwenEmbedding:
+    if not local_only and get_embedding_provider() == "qianwen":
+        return QianwenEmbedding(model_name_or_path or get_configured_embedding_model_name())
     device = get_default_embedding_device(device)
     repo_id, resolved_model, hf_home = resolve_embedding_model_path(
         model_name_or_path,

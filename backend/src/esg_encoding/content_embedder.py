@@ -12,7 +12,12 @@ from loguru import logger
 
 from .shared_embedding_model import get_shared_embedding_model
 from .gpu_model_lifecycle import backend_lazy_load_enabled
-from .embedding_settings import get_configured_embedding_model_name
+from .embedding_settings import (
+    embedding_artifact_matches,
+    get_configured_embedding_model_name,
+    get_embedding_artifact_identity,
+    get_embedding_provider,
+)
 
 from .models import TextSegment, DocumentContent, ReportContent, ProcessingConfig
 from .exceptions import ContentEmbeddingError
@@ -60,7 +65,7 @@ class ContentEmbedder:
                 hf_home=hf_home,
                 trust_remote_code=True,
             )
-            self.logger.info(f"模型加载成功，设备: {self.device}")
+            self.logger.info(f"Embedding ready: provider={get_embedding_provider()}, model={repo_id}")
 
         except Exception as e:
             raise ContentEmbeddingError(f"模型加载失败: {e}")
@@ -105,6 +110,11 @@ class ContentEmbedder:
             )
             object.__setattr__(report_content, "_embedding_matrix", contiguous)
             object.__setattr__(report_content, "_embedding_segment_ids", [s.segment_id for s in document_content.segments])
+            object.__setattr__(
+                report_content,
+                "_embedding_model",
+                get_embedding_artifact_identity(getattr(self.config, "embedding_model", None)),
+            )
 
             # Metric assessment uses a structure-preserving side corpus. Keep
             # it independent from the canonical one-row-per-segment matrix used
@@ -159,9 +169,7 @@ class ContentEmbedder:
         return attach_metric_embeddings(
             corpus,
             matrix,
-            embedding_model=str(
-                getattr(self.config, "embedding_model", "") or ""
-            ),
+            embedding_model=get_embedding_artifact_identity(getattr(self.config, "embedding_model", None)),
             normalized=True,
         )
     
@@ -204,6 +212,11 @@ class ContentEmbedder:
             相似度结果列表
         """
         try:
+            if not embedding_artifact_matches(
+                getattr(report_content, "_embedding_model", ""),
+                getattr(self.config, "embedding_model", None),
+            ):
+                raise ContentEmbeddingError("Report embeddings use a different model. Reprocess the report first.")
             # 生成查询嵌入
             model = self._ensure_model()
             query_embedding = model.encode([query_text], normalize_embeddings=True)[0]

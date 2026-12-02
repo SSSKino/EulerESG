@@ -1,8 +1,10 @@
 # EulerESG
 
-EulerESG is an evidence-grounded ESG disclosure analysis system. It routes each PDF page between native-text extraction and PaddleOCR-VL multimodal parsing based on page quality, then combines local vector retrieval, keyword retrieval, Qwen3 Reranker, and a remote LLM to produce metric-level disclosure status, values, units, years, page numbers, and evidence provenance.
+EulerESG is an evidence-grounded ESG disclosure analysis system. It routes each PDF page between native-text extraction and PaddleOCR-VL multimodal parsing based on page quality, then combines vector retrieval, keyword retrieval, Qwen3 reranking, and a remote LLM to produce metric-level disclosure status, values, units, years, page numbers, and evidence provenance. Embedding and reranking can each use a local model or the Qianwen AI Platform.
 
 The repository supports single-report analysis, aggregated analysis across multiple reports from the same company, cross-report comparison, disclosure graphs, standards browsing, and report-grounded question answering.
+
+[Quick Start](#quick-start) | [Qianwen Setup](#optional-qianwen-retrieval-models) | [API Overview](#api-overview) | [Troubleshooting](#troubleshooting)
 
 ## System Architecture
 
@@ -38,7 +40,7 @@ The architecture in the diagram maps to the current code as follows:
 5. The backend validates planned page ranges, returned page counts, order, and continuity. Missing pages cannot be reported as a successful document. Valid batches are merged into Markdown, page markers, and structured blocks.
 6. Table parsing expands `rowspan` and `colspan`, preserves table/row/cell identity, and can send low-confidence tables through a high-resolution second pass.
 7. Internal links extracted by PyMuPDF are attached to parsed segments. When retrieval matches a link source, the target page and the next seven pages are searched again within that bounded region. The region is not copied wholesale into final evidence.
-8. Harrier creates local embeddings. Segments, the embedding matrix, and a structure-preserving retrieval corpus are persisted for reanalysis, chat, and cross-report workflows.
+8. The configured embedding model (local Harrier by default) creates embeddings. Segments, the embedding matrix, and a structure-preserving retrieval corpus are persisted for reanalysis, chat, and cross-report workflows.
 9. Metric retrieval combines Code, profile aliases, BM25, semantic retrieval, HippoRAG, and linked-page candidates. Candidates are qualified and deterministically presorted, then a small dynamic TopK is derived from the number of relevant candidates. Only a limited pool reaches Qwen3 Reranker.
 10. The disclosure engine first applies deterministic direct-disclosure and value-validation rules. Remaining metrics are sent to the remote LLM in token-bounded evidence chunks. Successful metric results preserve the original metric order and use three disclosure states. Timeouts, invalid JSON, and other analysis faults fail the task instead of being disguised as `not_disclosed`.
 11. Results are written as JSON, Markdown, and Excel, then projected into the dashboard, metric table, evidence viewer, company assessment, cross-report analysis, and graph UI.
@@ -54,7 +56,7 @@ The system does not send an entire Markdown document directly to retrieval or th
 | `ESGMetric` | `metric_id`, `metric_name`, `metric_code`, `unit`, `definition`, `sasb_topic` | Represents one metric to evaluate. ID, name, Code, and unit jointly identify the metric; a shared Code alone cannot distinguish submetrics. |
 | `TextSegment` | `segment_id`, `page_number`, `segment_type`, coordinates, table identity, `value_text`, confidence, `structured_data` | Smallest evidence unit for text, table rows, cells, charts, figures, and link anchors. |
 | `DocumentContent` | `document_id`, `segments`, `markdown_content`, `content_revision` | Represents one fully parsed report. The revision prevents downstream artifacts from being mixed with a different document state. |
-| `ReportContent` | `document_content`, embeddings, and runtime matrix caches | Binds structured content to local vectors so reanalysis does not rerun OCR or encoding. |
+| `ReportContent` | `document_content`, embeddings, and runtime matrix caches | Binds structured segments to persisted vectors so assessment-only reanalysis can reuse them. |
 | `RetrievalResult` | score, matched terms, row/column context, link source/target, report provenance, score breakdown | Records why a candidate was retrieved and where it came from. |
 | `DisclosureAnalysis` | status, scalar value, `year_values`, `value_status`, evidence, reasoning, suggestions | Final result for one metric. Multiple years and conflicting values remain explicit. |
 | `ComplianceAssessment` | metric analyses, summary, score, framework, industry, company, source reports | Stable output contract for a report or an aggregated company assessment. |
@@ -126,24 +128,29 @@ PyMuPDF reads each PDF link annotation's rectangle, source page, internal target
 - If alignment fails, a `link_anchor` segment preserves the source page and anchor context.
 - For an internal link, the source row is retained and the target page plus the next seven pages are searched again within the same report.
 - If an internal target cannot be resolved, the source Code/anchor remains available and normal full-document retrieval continues.
+- Full-report semantic retrieval remains available when the linked region lacks qualified evidence for the current submetric. For year-sensitive metrics, incomplete linked year coverage can trigger a bounded supplement from the full report.
 - An external URI is marked `external_ignored`; no network request is made.
 
 Linked candidates still pass through the normal Code, alias, BM25, semantic, qualification, and reranking rules. Linked target data receives higher priority, but the entire linked region is never sent unconditionally to the reranker.
 
 ### 4. Embeddings and Reusable Artifacts
 
-[`content_embedder.py`](backend/src/esg_encoding/content_embedder.py) uses `microsoft/harrier-oss-v1-0.6b` to encode segments and normalize vectors. The matrix is attached to `ReportContent` as a NumPy representation so similarity can use matrix multiplication without allocating a Python vector object for every row.
+[`content_embedder.py`](backend/src/esg_encoding/content_embedder.py) uses the selected embedding model to encode segments and normalize vectors. The matrix is attached to `ReportContent` as a NumPy representation so similarity can use matrix multiplication without allocating a Python vector object for every row.
 
 Each successful report writes at least the following files under `uploads/outputs/embeddings`:
 
 | Artifact | Content | Downstream use |
 | --- | --- | --- |
 | `{file_id}_segments.json` | Complete `TextSegment` list | Reanalysis, chat, evidence navigation, and cross-report analysis |
-| `{file_id}_embeddings.npz` | Normalized matrix in segment row order | Dense retrieval and report Q&A |
-| `{file_id}_embeddings_meta.json` | Model, dimension, row count, digest, and content revision | Prevents loading the wrong model, order, or revision |
-| Retrieval corpus and manifest | Structure-preserving views of table rows, cells, and links | Prevents structured evidence from degrading into plain Markdown |
+| `{file_id}_embeddings.npz` | Normalized matrix in segment row order and its model identity | Dense retrieval and report Q&A |
+| `{file_id}_embeddings_meta.json` | Model identity, dimension, segment and embedding counts, content revision, and extraction diagnostics | Artifact inspection and provenance |
+| Optional retrieval corpus and manifest | Structure-preserving views with embedding matrix, digests, and manifest | Metric retrieval over table rows, cells, and linked context |
 
-`reanalyze` synchronously validates segment IDs, matrix rows, dimensions, digest, scope, and manifest. Invalid artifacts produce a conflict response and never trigger hidden OCR. New JSON, Markdown, and Excel outputs are staged in a temporary directory and committed through the manifest so readers cannot observe a half-written result set.
+`reanalyze` validates the canonical artifacts before queuing a job. It checks the configured embedding identity and the exact segment-ID and matrix-row alignment. Incompatible or missing canonical vectors return `409`. The optional retrieval sidecar has separate manifest and digest checks. Assessment outputs are staged and committed through the assessment manifest.
+
+#### Hosted Retrieval Models
+
+The [Qianwen adapter](backend/src/esg_encoding/qianwen_models.py) calls `qwen3.7-text-embedding` through the platform's [OpenAI-compatible embedding API](https://platform.qianwenai.com/docs/developer-guides/embeddings/embedding). The adapter sends up to 10 texts per request and restores vector order from the response indices. It calls `qwen3.7-text-rerank` through the [DashScope rerank API](https://platform.qianwenai.com/docs/api-reference/rerank/dashscope-rerank) and keeps each query's candidate pool in one request so the scores remain comparable. If that request fails, retrieval keeps the existing candidate order. See [Qianwen Setup](#optional-qianwen-retrieval-models).
 
 ### 5. Metric Retrieval and Dynamic TopK
 
@@ -158,7 +165,7 @@ The main retrieval flow is implemented in [`dual_channel.py`](backend/src/esg_en
 5. **Internal links**: performs a bounded second retrieval pass from a matching source into linked pages while preserving source page, target page, and anchor text.
 6. **HippoRAG**: provides relationship-oriented recall when available, but does not replace structured Code and table-evidence qualification.
 
-There is one intentional fast path. If the exact current Code and an unambiguous value occur in the same real data row and pass shared-Code label validation, the candidate can enter deterministic analysis without running aliases, BM25, links, dense retrieval, or Qwen. Other candidates use reciprocal-rank fusion, deduplication, qualification, and unified reranking.
+The exact-Code fast path requires an unambiguous value in a real data row and checks the submetric label when the Code is shared. If a target year is set, that year must appear in the row. Otherwise, a year-sensitive metric can take the fast path only when the row covers every year in its table or its profile declares a single reporting period. Rows with incomplete year coverage remain prioritized evidence while retrieval continues.
 
 #### Qualification and Presorting
 
@@ -233,7 +240,7 @@ Company and batch state is managed by [`company_registry.py`](backend/src/esg_en
 - The parent task enters the backend model lifecycle once. PDFs are extracted and persisted sequentially within that parent task, avoiding model unload/reload between reports.
 - If any PDF extraction fails, no new company assessment is published. Successful report artifacts remain available, and retry processes only failed reports.
 - The company virtual corpus loads each report's existing artifacts, namespaces `segment_id` and `source_table_id` as `file_id::original_id`, and attaches report name, report year, and original page number.
-- Embedding matrices are stacked directly when dimensions match. OCR and embedding are not repeated. Internal links are always resolved inside the same `source_report_id`.
+- Company analysis stacks saved embedding matrices that match the active embedding model and share a dimension. Reprocess incompatible source reports before aggregating them. Internal links resolve within their own `source_report_id`.
 - A successful company assessment increments `analysis_version`. During append, delete, or retry operations, the previous result is marked `stale` until the new version commits successfully.
 
 ### 8. Cross-Report Analysis
@@ -241,7 +248,7 @@ Company and batch state is managed by [`company_registry.py`](backend/src/esg_en
 [`cross_analysis.py`](backend/src/esg_encoding/cross_analysis.py) compares a user-selected topic independently of the standards compliance assessment:
 
 1. Validate at least two reports and current-user ownership.
-2. Run high-recall retrieval over each report's persisted embeddings, with keyword and relationship recall as needed.
+2. Use each report's compatible persisted embeddings, keyword recall, and optional relationship recall. Reports with incompatible embeddings remain available to text retrieval.
 3. Rerank candidates per report with Qwen3 and retain `top_k_evidence` items.
 4. Align metric name, year, unit, scope, and intensity basis. Incompatible values are not forced into the same series.
 5. Return structured metrics, summaries, and evidence for each report with `ok`, `no_structured_metrics`, or `error` status.
@@ -263,7 +270,7 @@ The graph service is implemented in [`disclosure_graph_service.py`](backend/src/
 
 [`chat_service.py`](backend/src/esg_encoding/services/chat_service.py) constructs report-level RAG context from persisted artifacts:
 
-- The normalized embedding matrix supports cosine/dot-product retrieval. Keyword retrieval is the fallback when the model is unavailable.
+- The normalized embedding matrix supports cosine/dot-product retrieval. Keyword retrieval remains available when vectors are missing or incompatible with the configured model.
 - The system retrieves ten candidates, uses the top five contents in the prompt, and returns the most relevant evidence segment IDs.
 - Report mode allows answers only from the active report and requires citations in `[SEGMENT_ID pPAGE]` form. General mode does not inject report content.
 - Sessions are isolated by `file_id`. Chat history is stored under the backend chat-history directory, while prompts include only a bounded recent window.
@@ -338,15 +345,15 @@ Detailed frontend data flow:
 | `paddleocr-vlm-server` | PaddleOCR-VL generation through vLLM continuous batching | Container network only, `8118`, GPU |
 | `paddleocr-model-init` | Initial Paddle model download and cache validation | One-shot task, GPU |
 | `paddleocr-worker-1/2` | Layout detection, region preprocessing, and OCR queue consumption | GPU |
-| `backend-model-init` | Embedding, reranker, and HippoRAG model download/cache validation | One-shot task |
+| `backend-model-init` | Local retrieval-model cache preparation and Qianwen configuration validation | One-shot task |
 | `backend` | FastAPI, report jobs, retrieval, disclosure inference, chat, and graphs | Host `8000`, GPU |
 | `frontend` | Next.js user interface | Host `3001` |
 
-The current [`vllm_config.yaml`](backend/paddleocr_vl/vllm_config.yaml) uses an RTX 3090 24 GB baseline. OCR, embedding, and reranking share one GPU. On smaller GPUs, reduce concurrency or memory utilization rather than increasing every parameter based solely on apparent free VRAM.
+The current [`vllm_config.yaml`](backend/paddleocr_vl/vllm_config.yaml) targets an RTX 3090 with 24 GB of VRAM. PaddleOCR-VL and the local retrieval models share the GPU. Hosted retrieval models run on Qianwen, while OCR still uses the local GPU. Use steady-state GPU utilization, queue depth, and OOM events to tune smaller GPUs.
 
 ### Two Different Batch Concepts
 
-- `PADDLEOCR_PAGE_BATCH_SIZE=7`: number of PDF pages in one Redis task. A 116-page report creates 17 tasks.
+- `PADDLEOCR_PAGE_BATCH_SIZE=7`: maximum number of PDF pages in one Redis task. For example, 116 consecutive OCR pages with identical preprocessing options form 17 tasks.
 - `PADDLEOCR_VL_REC_MAX_CONCURRENCY=16`: maximum VLM region requests issued concurrently by each worker.
 - `max-num-seqs=32`: number of sequences vLLM can schedule concurrently, aligned with two workers at 16 requests each.
 - `max-num-batched-tokens=32768`: token budget available to one vLLM scheduling step.
@@ -364,8 +371,9 @@ Increasing the page batch reduces Redis scheduling overhead but does not increas
 | `gpu-memory-utilization` | `0.40` | vLLM target GPU-memory fraction |
 | `max-num-seqs` | `32` | Concurrent vLLM sequences |
 | `max-num-batched-tokens` | `32768` | vLLM scheduler token budget |
-| `LOCAL_RERANKER_BATCH_SIZE` | `8` | Qwen3 Reranker inference batch |
-| `LOCAL_RERANKER_MAX_LENGTH` | `model` | Use the model limit, currently resolved as 40,960 tokens |
+| `EMBEDDING_PROVIDER` / `RERANK_PROVIDER` | `local` / `local` | Set either to `qianwen` in the backend environment to use the platform |
+| `LOCAL_RERANKER_BATCH_SIZE` | `8` | Batch size for the local Qwen3 reranker |
+| `LOCAL_RERANKER_MAX_LENGTH` | `model` | Use the local reranker's context limit |
 | `REPORT_DYNAMIC_TOPK_MIN` | `28` | Compose minimum target for the dynamic evidence window; no irrelevant padding |
 | `REPORT_DYNAMIC_TOPK_LOG_FACTOR` | `4` | Logarithmic growth factor as qualified candidates increase |
 | `REPORT_RERANK_POOL_MULTIPLIER` | `1.5` | Candidate-pool multiplier sent to the reranker |
@@ -382,7 +390,7 @@ The backend requests Paddle resource release only after the whole document finis
 
 - Windows 11 with Docker Desktop/WSL2, or Linux with NVIDIA Container Toolkit.
 - An NVIDIA GPU and container-compatible GPU driver. The current Compose setup is tuned for one 24 GB GPU.
-- Network access to container registries, ModelScope, and Hugging Face during the initial build and model validation.
+- Network access to container registries and the configured model sources during setup. Hosted models also require outbound HTTPS access to the corresponding APIs at runtime.
 - Sufficient disk space for images, model caches, and the `uploads` directory.
 
 ### 1. Configure Environment Variables
@@ -407,7 +415,31 @@ LLM_BASE_URL="https://your-openai-compatible-endpoint/v1"
 LLM_MODEL="your-model-name"
 ```
 
-Do not commit a real API key in `backend/config/.env`.
+Keep API keys in the backend environment.
+
+### Optional Qianwen Retrieval Models
+
+The default providers are local Harrier and Qwen3-Reranker-4B. In `backend/config/.env`, set either provider to `qianwen` to use the platform for that stage. This example enables both.
+
+```dotenv
+EMBEDDING_PROVIDER=qianwen
+RERANK_PROVIDER=qianwen
+QIANWEN_API_KEY=replace_with_your_platform_key
+QIANWEN_EMBEDDING_MODEL=qwen3.7-text-embedding
+QIANWEN_EMBEDDING_DIMENSIONS=2560
+```
+
+- To use hosted reranking with existing local vectors, set `EMBEDDING_PROVIDER=local` and `RERANK_PROVIDER=qianwen`.
+- Hosted embedding defaults to `qwen3.7-text-embedding` at 2,560 dimensions. For an existing hosted deployment, update the model and dimension overrides to match the example or remove them to use the new defaults. If explicitly selecting `text-embedding-v4` or `text-embedding-v3`, omit the dimension override to use 1,024 dimensions. Hosted reranking uses `qwen3.7-text-rerank`. `DASHSCOPE_API_KEY` is accepted as a fallback for the platform key. The disclosure LLM still uses the independent `LLM_*` settings.
+- Enabled stages send their inputs to Qianwen over HTTPS. Embedding sends segment and query text. Reranking sends the shortlisted passages and query. HippoRAG has a separate `HIPPO_EMBEDDING_MODEL` setting.
+- After changing the embedding provider, model, or dimensions, use [Reprocess](#reprocess-vs-reanalyze) to regenerate vectors for existing reports. Changing only the reranker keeps saved vectors reusable.
+
+For an already running stack, run the model preflight again. Recreate the backend after preflight exits successfully and active report jobs have finished.
+
+```powershell
+docker compose up --no-deps --force-recreate --exit-code-from backend-model-init backend-model-init
+docker compose up -d --no-deps --force-recreate backend
+```
 
 ### 2. Build and Start
 
@@ -416,13 +448,14 @@ docker compose up --build -d
 docker compose ps
 ```
 
-On first startup, `paddleocr-model-init` and `backend-model-init` download and validate model caches. Normal runtime switches to offline cache use after initialization succeeds.
+On first startup, `paddleocr-model-init` prepares OCR models. `backend-model-init` prepares the selected local retrieval models and checks the Qianwen key and embedding settings when enabled. The check validates configuration. Live platform requests occur during retrieval and indexing.
 
 ### 3. Access Services
 
 - Frontend: <http://localhost:3001>
 - FastAPI: <http://localhost:8000>
-- OpenAPI: <http://localhost:8000/docs>
+- Interactive API docs: <http://localhost:8000/docs>
+- OpenAPI schema: <http://localhost:8000/openapi.json>
 - Health check: <http://localhost:8000/api/health>
 
 Follow processing logs:
@@ -595,12 +628,12 @@ The example shows stable core semantics; actual Pydantic/JSON output is authorit
 
 ### Reprocess vs. Reanalyze
 
-| Endpoint | Input | Runs Paddle | Use case |
+| Endpoint | Input | Runs PDF extraction | Use case |
 | --- | --- | --- | --- |
-| `POST /api/reports/{file_id}/reprocess` | Original PDF | Yes | Missing pages, table-structure errors, OCR model changes, extraction changes |
-| `POST /api/reports/{file_id}/reanalyze` | Validated segments, embeddings, and manifest | No | Profile, retrieval, TopK, LLM, or metric-rule changes |
+| `POST /api/reports/{file_id}/reprocess` | Original PDF | Yes, with current page routing | Missing pages, table errors, OCR changes, embedding provider/model/dimension changes |
+| `POST /api/reports/{file_id}/reanalyze` | Compatible persisted segments and embeddings | No | Reranker, profile, TopK, LLM, or metric-rule changes |
 
-Both endpoints reject a second active job for the same report. `reanalyze` validates artifacts synchronously before creating the background job. Row-count, digest, scope, or revision mismatches return a conflict instead of failing later in the worker.
+Both endpoints reject a second active job for the same report. `reanalyze` returns `409` when canonical artifacts are missing, their row mapping is invalid, or their embedding identity is incompatible. Reanalysis also requires valid framework and scope metadata.
 
 ### Cross Analysis Endpoint
 
@@ -686,7 +719,7 @@ Neighbor endpoints are `/api/reports/{file_id}/disclosure-graph/neighbors` and `
 | `422` | Invalid upload mode/count, unsupported framework, incompatible company scope, duplicate report, company report limit |
 | `500` | Unhandled extraction, model, persistence, or analysis fault; inspect job error and backend logs |
 
-The running `/docs` endpoint is the authoritative machine-readable definition of Pydantic request and response models. This section describes how those fields behave across the complete workflow.
+The running `/openapi.json` endpoint contains the machine-readable API contract. Explore it interactively at `/docs`.
 
 ## Data and Artifacts
 
@@ -739,6 +772,16 @@ The backend validates expected pages per batch and full-report page continuity. 
 - Check for remote LLM timeout, non-JSON output, or context-window errors.
 - Analysis exceptions are not converted into `not_disclosed`; the job retains an explicit failure state.
 - For reports with valid segments and embeddings, call `reanalyze` instead of rerunning PaddleOCR.
+
+### Qianwen Retrieval Fails
+
+```powershell
+docker compose logs --tail=100 backend-model-init backend
+```
+
+- Check the selected providers, platform key, and embedding dimensions in `backend/config/.env` if preflight fails.
+- If preflight passes but a request fails, inspect the HTTP status in the backend logs and verify HTTPS access to `maas.qianwenaiapi.com`. Failed embedding calls block vector generation. Failed rerank calls keep the candidate order from retrieval.
+- If `reanalyze` returns `409` after an embedding change, reprocess the original PDF. For a company assessment, reprocess each incompatible source report before rebuilding the aggregate.
 
 ## Development and Verification
 

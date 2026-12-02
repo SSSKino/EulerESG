@@ -207,6 +207,8 @@ services:
     image: euleresg-backend:dev
     restart: "no"
     command: ["python3", "/workspace/backend/model_preflight.py"]
+    env_file:
+      - ./backend/config/.env
     environment:
       PYTHONPATH: /workspace/backend/src
       HF_HOME: /root/.cache/huggingface

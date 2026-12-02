@@ -21,7 +21,12 @@ from .metric_corpus import (
 )
 from .reranker import get_reranker
 from .scoring import *  # noqa: F401,F403
-from ..embedding_settings import get_configured_rerank_model_name
+from ..embedding_settings import (
+    embedding_artifact_matches,
+    get_configured_rerank_model_name,
+    get_embedding_artifact_identity,
+    get_embedding_provider,
+)
 from ..exceptions import ContentEmbeddingError, ESGEncodingError
 from ..models import ESGMetric, ProcessingConfig, ReportContent, RetrievalResult, SemanticExpansion
 from ..shared_embedding_model import encode_query_texts, get_shared_embedding_model
@@ -70,7 +75,7 @@ class SemanticRetriever:
                 hf_home=os.getenv("HF_HOME", "/root/.cache/huggingface"),
                 trust_remote_code=True,
             )
-            logger.info(f"Embedding model loaded successfully, device: {device}")
+            logger.info(f"Embedding ready: provider={get_embedding_provider()}, model={self.config.embedding_model}")
         except Exception as e:
             logger.error(f"Failed to load embedding model: {str(e)}")
             raise ContentEmbeddingError(f"Failed to load embedding model: {str(e)}")
@@ -186,7 +191,9 @@ class SemanticRetriever:
             return None
         try:
             corpus = resolve_metric_retrieval_corpus(report_content)
-            signature = corpus.corpus_signature
+            model_name = getattr(self.config, "embedding_model", None)
+            expected_model = get_embedding_artifact_identity(model_name)
+            signature = (corpus.corpus_signature, expected_model)
             cached = getattr(
                 report_content,
                 "_metric_semantic_retrieval_cache",
@@ -211,10 +218,9 @@ class SemanticRetriever:
                     "Metric search units do not match retrieval view count"
                 )
             embedded = metric_embeddings(corpus)
-            expected_model = str(getattr(self.config, "embedding_model", "") or "")
             if embedded is not None:
                 matrix, _view_ids, stored_model = embedded
-                if stored_model and expected_model and stored_model != expected_model:
+                if not embedding_artifact_matches(stored_model, model_name):
                     embedded = None
             if embedded is None:
                 if not units:
@@ -486,6 +492,12 @@ class SemanticRetriever:
             # same matrix across metrics. This avoids rebuilding a large numpy array
             # for every metric without moving any passage vectors back onto GPU.
             metric_semantic = self._metric_semantic_corpus(report_content)
+            if metric_semantic is None and not embedding_artifact_matches(
+                getattr(report_content, "_embedding_model", ""),
+                getattr(self.config, "embedding_model", None),
+            ):
+                logger.warning("Skipping incompatible document embeddings during semantic retrieval.")
+                return []
             embedding_cache = (
                 (metric_semantic[0], metric_semantic[1])
                 if metric_semantic is not None

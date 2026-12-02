@@ -10,6 +10,7 @@ import time
 import numpy as np
 
 from ..auth.service import get_user_id_from_authorization
+from ..embedding_settings import embedding_artifact_matches, get_embedding_artifact_identity
 from ..gpu_model_lifecycle import with_backend_model_task
 from ..retrieval.hipporag.hooks import warm_hipporag_after_upload
 from .report_jobs import (
@@ -295,13 +296,19 @@ def _load_validated_report_artifacts(file_id: str) -> dict:
     persisted NumPy matrix, is therefore a conflict that requires a full
     reprocess instead of an implicit OCR/embedding fallback.
     """
+    model_name = getattr(system_components.get("config"), "embedding_model", None)
     artifacts = file_manager.load_report_artifacts(
         file_id,
         include_metric_corpus=True,
+        expected_embedding_model=get_embedding_artifact_identity(model_name),
     )
     if not artifacts:
         raise _report_artifact_conflict(
             "Persisted report segments and embeddings are unavailable; reprocess the report first."
+        )
+    if not embedding_artifact_matches(artifacts.get("embedding_model"), model_name):
+        raise _report_artifact_conflict(
+            "Persisted report embeddings use a different model or dimension; reprocess the report first."
         )
 
     segments = list(artifacts.get("segments") or [])
@@ -362,6 +369,7 @@ def _report_content_from_artifacts(file_info: dict, artifacts: dict) -> ReportCo
         embeddings=[],
     )
     object.__setattr__(report_content, "_embedding_matrix", artifacts["embedding_matrix"])
+    object.__setattr__(report_content, "_embedding_model", artifacts.get("embedding_model", ""))
     object.__setattr__(
         report_content,
         "_embedding_segment_ids",

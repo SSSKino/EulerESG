@@ -11,7 +11,7 @@ from loguru import logger
 import numpy as np
 
 from ..shared_embedding_model import encode_query_texts, get_shared_embedding_model
-from ..embedding_settings import get_configured_embedding_model_name
+from ..embedding_settings import embedding_artifact_matches, get_configured_embedding_model_name
 from ..models import (
     ProcessingConfig,
     ChatMessage,
@@ -115,10 +115,14 @@ class ESGChatbot:
             try:
                 mat = getattr(report_content, "_embedding_matrix", None)
                 ids = getattr(report_content, "_embedding_segment_ids", None)
-                if mat is not None and ids is not None:
+                compatible = embedding_artifact_matches(
+                    getattr(report_content, "_embedding_model", ""),
+                    getattr(self.config, "embedding_model", None),
+                )
+                if compatible and mat is not None and ids is not None:
                     self._embedding_matrix = np.asarray(mat, dtype=np.float32)
                     self._embedding_segment_ids = [str(x) for x in list(ids)]
-                elif getattr(report_content, "embeddings", None):
+                elif compatible and getattr(report_content, "embeddings", None):
                     ids2 = [e.segment_id for e in report_content.embeddings]
                     mat2 = np.asarray([e.embedding for e in report_content.embeddings], dtype=np.float32)
                     self._embedding_matrix = mat2

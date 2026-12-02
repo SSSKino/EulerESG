@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ..content_extractor import enrich_document_with_pdf_links
 from ..content_revision import document_content_revision
+from ..embedding_settings import get_configured_rerank_model_name, get_embedding_artifact_identity, get_rerank_provider
 from ..models import MetricRetrievalResult, ProcessingConfig, ReportContent
 from .dual_channel import DualChannelRetriever
 from .metric_corpus import metric_embeddings, resolve_metric_retrieval_corpus
@@ -187,8 +188,8 @@ def iter_metric_collection_results(
     expansions = {item.metric_id: item for item in (getattr(metric_collection, "semantic_expansions", None) or [])}
     config_payload = config.model_dump(mode="json") if hasattr(config, "model_dump") else vars(config)
     model_versions = {
-        "embedding": os.getenv("EMBEDDING_MODEL", ""),
-        "reranker": os.getenv("RERANK_MODEL", ""),
+        "embedding": get_embedding_artifact_identity(getattr(config, "embedding_model", None)),
+        "reranker": (get_rerank_provider(), get_configured_rerank_model_name()),
     }
     revision = document_content_revision(report_content)
     metric_corpus_signature = "legacy"

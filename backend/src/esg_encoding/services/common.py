@@ -1156,6 +1156,7 @@ def _load_specific_report_context(file_id: str):
                 # Attach fast retrieval cache (avoid converting large matrix to python lists)
                 setattr(report_content_obj, "_embedding_matrix", art.get("embedding_matrix"))
                 setattr(report_content_obj, "_embedding_segment_ids", art.get("embedding_segment_ids"))
+                setattr(report_content_obj, "_embedding_model", art.get("embedding_model", ""))
                 logger.info(f"Loaded persisted segments+embeddings for {file_id} from {art.get('embeddings_path')}")
 
         # (b) no artifacts: load markdown -> parse -> compute embeddings -> persist
@@ -1228,6 +1229,7 @@ def _load_specific_report_context(file_id: str):
                         if embedded_matrix is not None and embedded_ids is not None:
                             object.__setattr__(tmp_report, "_embedding_matrix", embedded_matrix)
                             object.__setattr__(tmp_report, "_embedding_segment_ids", embedded_ids)
+                            object.__setattr__(tmp_report, "_embedding_model", getattr(embedded_report, "_embedding_model", ""))
                         metric_corpus = getattr(
                             embedded_report,
                             "_metric_retrieval_corpus",
@@ -1536,6 +1538,7 @@ ESG合规评估总结:
                 embeddings=report_content.embeddings if hasattr(report_content, 'embeddings') else []
             )
             source_matrix = getattr(report_content, "_embedding_matrix", None)
+            object.__setattr__(enhanced_content, "_embedding_model", getattr(report_content, "_embedding_model", ""))
             source_embedding_ids = getattr(
                 report_content,
                 "_embedding_segment_ids",
