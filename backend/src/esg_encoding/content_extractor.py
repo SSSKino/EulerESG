@@ -26,6 +26,7 @@ from loguru import logger
 from .content_revision import bump_document_content_revision
 from .exceptions import ContentExtractionError
 from .models import DocumentContent, ProcessingConfig, TextSegment
+from .qianwen_ocr import MODEL as QIANWEN_OCR_MODEL, extract_pdf_pages, get_report_ocr_provider
 from .visual_assets import (
     append_visual_markers,
     collect_table_records,
@@ -896,7 +897,7 @@ def enrich_document_with_pdf_links(
     document_content: DocumentContent,
     pdf_path: Optional[str | Path] = None,
 ) -> Dict[str, int]:
-    """Attach internal-link topology to Paddle-derived segments without extracting PDF body text."""
+    """Attach internal-link topology to segments without replacing their body text."""
     summary = {"links": 0, "internal": 0, "external_ignored": 0, "anchors_created": 0}
     content_changed = False
     if not _env_bool("REPORT_LINK_RESOLUTION_ENABLED", True):
@@ -1320,12 +1321,7 @@ class _SimpleHTMLTableParser(HTMLParser):
 
 
 class ContentExtractor:
-    """通过 PaddleOCR-VL v1.6 Redis 队列提取报告内容。
-
-    主要环境变量：
-        PADDLEOCR_PAGE_BATCH_SIZE: backend 拆分 PDF 的每批页数，默认 7。
-        PADDLEOCR_VL_TIMEOUT: 解析等待超时时间，单位秒。
-    """
+    """Normalize documents extracted by the selected report OCR provider."""
 
     def __init__(self, config: ProcessingConfig | None = None):
         self.config = config or ProcessingConfig()
@@ -1347,6 +1343,9 @@ class ContentExtractor:
         source_path = Path(file_path).resolve()
         if not source_path.exists():
             raise ContentExtractionError(f"文件不存在: {source_path}", file_path=str(source_path))
+
+        if get_report_ocr_provider() == "qianwen":
+            return self._extract_qianwen_pdf(source_path)
 
         start = time.perf_counter()
         paddle_lifecycle_job_id = ""
@@ -1527,6 +1526,61 @@ class ContentExtractor:
         finally:
             if paddle_lifecycle_job_id:
                 self._release_paddle_after_document(paddle_lifecycle_job_id)
+
+    def _extract_qianwen_pdf(self, source_path: Path) -> DocumentContent:
+        started = time.perf_counter()
+        self._emit_progress("ocr_start", "Document extraction started.", 10)
+
+        def report_progress(done: int, total: int) -> None:
+            self.logger.info(f"Qwen3.5-OCR page progress: file={source_path.name}, pages={done}/{total}")
+            self._emit_progress("ocr_batch_processing", "Reading document content.", 10 + 32 * done / total,
+                                ocr_provider="qianwen", pages_done=done, total_pages=total)
+
+        pages = extract_pdf_pages(source_path, progress=report_progress)
+        document_id = self._document_id(source_path)
+        segments: List[TextSegment] = []
+        for page, markdown in enumerate(pages, start=1):
+            if not markdown:
+                continue
+            page_segments = self._segments_from_markdown(markdown, f"{document_id}_page{page}", page_number=page)
+            if not page_segments:
+                raise ContentExtractionError(f"Qwen3.5-OCR page {page} returned no usable segments.", file_path=str(source_path))
+            for segment in page_segments:
+                segment.structured_data = {
+                    **(segment.structured_data or {}),
+                    "source": "qianwen_ocr_markdown",
+                    "parser": QIANWEN_OCR_MODEL,
+                }
+            segments.extend(page_segments)
+        if not segments:
+            raise ContentExtractionError("Qwen3.5-OCR found no readable content in the PDF.", file_path=str(source_path))
+
+        self._stitch_continued_tables(segments)
+        blank_pages = [page for page, text in enumerate(pages, start=1) if not text]
+        document = DocumentContent(
+            document_id=document_id,
+            file_path=str(source_path),
+            segments=segments,
+            markdown_content=self._markdown_from_final_segments(segments),
+            extraction_diagnostics={
+                "schema_version": 1,
+                "ocr_provider": "qianwen",
+                "ocr_model": QIANWEN_OCR_MODEL,
+                "pages_done": len(pages),
+                "total_pages": len(pages),
+                "pages_without_readable_text": blank_pages,
+            },
+        )
+        enrich_document_with_pdf_links(document, source_path)
+        write_empty_visual_manifest(
+            source_path,
+            [{"page_number": number} for number in range(1, len(pages) + 1)],
+            parser_schema=QIANWEN_OCR_MODEL,
+        )
+        self.logger.info(f"Qwen3.5-OCR complete: file={source_path.name}, pages={len(pages)}, "
+                         f"no_text={len(blank_pages)}, segments={len(segments)}, elapsed={time.perf_counter() - started:.2f}s")
+        self._emit_progress("ocr_done", "Document extraction completed.", 45, segments=len(segments))
+        return document
 
     def save_markdown(self, document_content: DocumentContent, output_path: str | None = None) -> str:
         """保存供检索和审计使用的最终 Markdown，不包含 OCR 中间产物。"""
@@ -3293,26 +3347,29 @@ class ContentExtractor:
     # 从 PaddleOCR-VL Markdown 输出构造 TextSegment
     # ------------------------------------------------------------------
 
-    def _segments_from_markdown(self, markdown: str, document_id: str) -> List[TextSegment]:
+    def _segments_from_markdown(
+        self, markdown: str, document_id: str, *, page_number: Optional[int] = None,
+    ) -> List[TextSegment]:
         blocks = self._split_markdown_blocks(markdown)
         segments: List[TextSegment] = []
         seq = 0
         table_index = 0
-        current_page = 1
+        current_page = page_number or 1
         current_heading = ""
         section_path: List[str] = []
 
         for block in blocks:
             marker = self._page_marker(block)
             if marker is not None:
-                current_page = marker
+                if page_number is None:
+                    current_page = marker
                 continue
 
             block = block.strip()
             if not block:
                 continue
 
-            visual = parse_visual_marker(block)
+            visual = parse_visual_marker(block) if page_number is None else None
             if visual:
                 # Preserve the durable asset in its manifest, but do not create a
                 # dense-retrieval row for an empty crop placeholder.
@@ -3448,7 +3505,8 @@ class ContentExtractor:
                 level = len(heading_match.group(1)) if heading_match else 1
                 section_path = section_path[: max(0, level - 1)] + [content]
             if (
-                segment_type == "text"
+                page_number is None
+                and segment_type == "text"
                 and len(content.strip()) < int(getattr(self.config, "min_text_length", 10) or 10)
                 and not _is_meaningful_short_text(content)
             ):

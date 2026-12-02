@@ -34,6 +34,7 @@ from ..company_registry import (
 )
 from ..company_reports import build_company_report_content
 from ..gpu_model_lifecycle import with_backend_model_task
+from ..report_embeddings import rebuild_report_embeddings
 
 
 def _patch_file(file_id: str, **updates: Any) -> None:
@@ -209,6 +210,16 @@ def _write_company_assessment(
     }
 
 
+def _rebuild_report_vectors(file_id: str, file_info: Dict[str, Any]) -> None:
+    rebuild_report_embeddings(
+        file_id,
+        file_info,
+        manager=file_manager,
+        embedder=system_components["report_encoder"].embedder,
+        model_name=getattr(system_components.get("config"), "embedding_model", None),
+    )
+
+
 def _extract_one_report(
     file_info: Dict[str, Any],
     *,
@@ -218,6 +229,9 @@ def _extract_one_report(
     existing = file_manager.load_report_artifacts(file_id)
     if existing and existing.get("segments") is not None:
         logger.info(f"Reusing existing report artifacts for company report {file_id}")
+        return
+    if file_manager.load_report_artifacts(file_id, segments_only=True):
+        _rebuild_report_vectors(file_id, file_info)
         return
 
     encoder = system_components["report_encoder"]
@@ -364,7 +378,12 @@ def _run_company_batch_job(
     try:
         company_registry.mark_analysis_started(company_id)
         company = company_registry.get_company(company_id) or company
-        report_content, source_reports = build_company_report_content(company)
+
+        def rebuild_company_report_vectors(file_id: str, file_info: dict) -> None:
+            update_report_job(job_id, status="processing", stage="embedding_rebuilding", progress=57)
+            _rebuild_report_vectors(file_id, file_info)
+
+        report_content, source_reports = build_company_report_content(company, rebuild_embeddings=rebuild_company_report_vectors)
         scope_config = dict(company.get("scope_config") or {})
         scopes = _build_scopes(
             scope_config.get("framework"),

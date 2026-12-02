@@ -110,6 +110,26 @@ class QianwenModelsTests(unittest.TestCase):
                 with self.assertRaisesRegex(QianwenModelError, "invalid result indices"):
                     QianwenReranker().compute_score([("query", "a"), ("query", "b")])
 
+    def test_rerank_preserves_values_in_long_passages_and_complete_rows(self):
+        passage = "context " * 112 + "Employee engagement: 87%"
+        row = "| Employee engagement | % | FY2023: 84% | FY2024: 87% |"
+        table = "Executive summary\n" + "context " * 112 + "\n" + row
+        pairs = [["Canonical metric: Employee engagement\n" + "definition " * 90, passage]] * 79
+        pairs.append([pairs[0][0], table])
+
+        def response(request):
+            documents = json.loads(request.content)["input"]["documents"]
+            self.assertEqual(len(documents), 80)
+            self.assertIn("Employee engagement: 87%", documents[0])
+            self.assertIn(row, documents[-1])
+            return httpx.Response(200, json={"output": {"results": [
+                {"index": i, "relevance_score": 0.5} for i in range(80)
+            ]}})
+
+        with httpx.Client(transport=httpx.MockTransport(response)) as client:
+            with patch("esg_encoding.qianwen_models._client", return_value=client):
+                QianwenReranker().compute_score(pairs, instruction="ranking rules " * 90)
+
     def test_artifact_compatibility_includes_provider_and_dimension(self):
         self.assertTrue(embedding_artifact_matches("qianwen:qwen3.7-text-embedding:256"))
         self.assertFalse(embedding_artifact_matches("qianwen:text-embedding-v4:256"))

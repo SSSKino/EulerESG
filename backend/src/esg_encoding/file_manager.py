@@ -6,6 +6,7 @@
 import os
 import re
 import shutil
+import tempfile
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -935,7 +936,9 @@ class FileManager:
             removed.append(resolved.name)
         return sorted(set(removed))
 
-    def save_report_artifacts(self, file_id: str, report_content: ReportContent) -> Dict[str, str]:
+    def save_report_artifacts(
+        self, file_id: str, report_content: ReportContent, *, embeddings_only: bool = False
+    ) -> Dict[str, str]:
         """Persist segments + embeddings for fast chat retrieval.
 
         Files written under: uploads/outputs/embeddings/
@@ -951,10 +954,17 @@ class FileManager:
         segments_path = self.embeddings_outputs / f"{file_id}_segments.json"
         emb_path = self.embeddings_outputs / f"{file_id}_embeddings.npz"
         meta_path = self.embeddings_outputs / f"{file_id}_embeddings_meta.json"
+        if embeddings_only:
+            info = self.metadata.get("files", {}).get(file_id, {})
+            segments_path = Path(info.get("segments_path") or segments_path)
+            emb_path = Path(info.get("embeddings_path") or emb_path)
+            meta_path = Path(info.get("embeddings_meta_path") or meta_path)
+            if not segments_path.is_file():
+                raise FileNotFoundError("Persisted report segments are missing.")
 
         # 1) segments
         segments = report_content.document_content.segments or []
-        segments_payload = [
+        segments_payload = [] if embeddings_only else [
             {
                 "segment_id": s.segment_id,
                 "content": s.content,
@@ -979,7 +989,8 @@ class FileManager:
             }
             for s in segments
         ]
-        segments_path.write_text(json.dumps(segments_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not embeddings_only:
+            segments_path.write_text(json.dumps(segments_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # 2) embeddings
         emb_objs = report_content.embeddings or []
@@ -992,12 +1003,20 @@ class FileManager:
             seg_ids = [e.segment_id for e in emb_objs]
             emb_matrix = np.asarray([e.embedding for e in emb_objs], dtype=np.float32) if emb_objs else np.zeros((0, 0), dtype=np.float32)
         embedding_model = str(getattr(report_content, "_embedding_model", "") or "")
-        np.savez_compressed(
-            emb_path,
-            embeddings=emb_matrix,
-            segment_ids=np.array(seg_ids, dtype=object),
-            embedding_model=np.asarray(embedding_model),
-        )
+        if embeddings_only:
+            emb_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=emb_path.parent, suffix=".npz", delete=False) as handle:
+            temp_path = Path(handle.name)
+        try:
+            np.savez_compressed(
+                temp_path,
+                embeddings=emb_matrix,
+                segment_ids=np.array(seg_ids, dtype=object),
+                embedding_model=np.asarray(embedding_model),
+            )
+            os.replace(temp_path, emb_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
         # 3) meta
         extraction_diagnostics = _json_safe_extraction_diagnostics(
@@ -1020,7 +1039,7 @@ class FileManager:
             "saved_at": datetime.now().isoformat(),
             "extraction_diagnostics": extraction_diagnostics,
         }
-        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._atomic_write_json(meta_path, meta)
 
         # 4) Optional metric-retrieval sidecar. The canonical v1 artifacts above
         # are already complete; a sidecar failure must never invalidate them.
@@ -1078,6 +1097,7 @@ class FileManager:
         *,
         include_metric_corpus: bool = False,
         expected_embedding_model: Optional[str] = None,
+        segments_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Load persisted segments + embeddings.
 
@@ -1089,11 +1109,13 @@ class FileManager:
         emb_path = Path(info.get("embeddings_path")) if info.get("embeddings_path") else (self.embeddings_outputs / f"{file_id}_embeddings.npz")
         meta_path = Path(info.get("embeddings_meta_path")) if info.get("embeddings_meta_path") else (self.embeddings_outputs / f"{file_id}_embeddings_meta.json")
 
-        if not seg_path.exists() or not emb_path.exists():
+        if not seg_path.exists() or (not segments_only and not emb_path.exists()):
             return None
 
         try:
             segments_raw = json.loads(seg_path.read_text(encoding="utf-8"))
+            if not isinstance(segments_raw, list):
+                return None
             segments: List[TextSegment] = []
             for s in segments_raw:
                 if not isinstance(s, dict):
@@ -1126,13 +1148,23 @@ class FileManager:
                 except Exception:
                     continue
 
-            data = np.load(emb_path, allow_pickle=True)
-            emb_matrix = data.get("embeddings")
-            seg_ids = data.get("segment_ids")
-            seg_ids = [str(x) for x in (seg_ids.tolist() if seg_ids is not None else [])]
+            if segments_only:
+                ids = [segment.segment_id for segment in segments]
+                if len(ids) != len(segments_raw) or not ids or len(set(ids)) != len(ids) or any(
+                    not isinstance(row.get("segment_id"), str) or not row["segment_id"].strip()
+                    for row in segments_raw
+                ):
+                    return None
+
+            emb_matrix, seg_ids, stored_model = None, [], None
+            if not segments_only:
+                with np.load(emb_path, allow_pickle=True) as data:
+                    emb_matrix = data.get("embeddings")
+                    stored_ids = data.get("segment_ids")
+                    seg_ids = [str(x) for x in (stored_ids.tolist() if stored_ids is not None else [])]
+                    stored_model = data.get("embedding_model")
 
             content_revision = 1
-            stored_model = data.get("embedding_model")
             embedding_model = str(stored_model.item()) if stored_model is not None else ""
             extraction_diagnostics = _json_safe_extraction_diagnostics(
                 info.get("extraction_diagnostics")
@@ -1140,7 +1172,9 @@ class FileManager:
             if meta_path.exists():
                 try:
                     artifact_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    if stored_model is None:
+                    if segments_only and int(artifact_meta.get("segment_count", len(segments))) != len(segments):
+                        return None
+                    if stored_model is None and not segments_only:
                         embedding_model = str(artifact_meta.get("embedding_model") or "")
                     content_revision = max(
                         1,
@@ -1163,7 +1197,7 @@ class FileManager:
                 "segments_path": str(seg_path),
                 "embeddings_path": str(emb_path),
             }
-            if include_metric_corpus:
+            if include_metric_corpus and not segments_only:
                 metric_corpus = self.load_metric_retrieval_artifacts(
                     file_id,
                     segments,

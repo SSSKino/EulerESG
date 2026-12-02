@@ -104,6 +104,7 @@ _STAGE_MESSAGES = {
     "summary_ready": "Preparing summary.",
     "artifacts_loading": "Loading saved report evidence.",
     "artifacts_loaded": "Saved report evidence loaded.",
+    "embedding_rebuilding": "Preparing saved report evidence.",
     "assessment_start": "Starting disclosure assessment.",
     "assessment_scope": "Analyzing disclosure information.",
     "assessment_scope_done": "Disclosure assessment updated.",

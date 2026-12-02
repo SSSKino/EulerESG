@@ -16,6 +16,7 @@ from esg_encoding.embedding_settings import (
     get_rerank_provider,
 )
 from esg_encoding.qianwen_models import require_qianwen_api_key
+from esg_encoding.qianwen_ocr import get_report_ocr_provider
 from esg_encoding.shared_embedding_model import prefer_local_model
 from esg_encoding.retrieval.hipporag.settings import (
     HippoRAGSettings,
@@ -85,7 +86,7 @@ def main() -> int:
         get_qianwen_embedding_dimensions(get_configured_embedding_model_name())
     if rerank_provider == "local":
         model_ids.add(get_configured_rerank_model_name())
-    if "qianwen" in {embedding_provider, rerank_provider}:
+    if "qianwen" in {embedding_provider, rerank_provider, get_report_ocr_provider()}:
         require_qianwen_api_key()
         print("[BackendModelPreflight] Qianwen model settings validated", flush=True)
     hippo_settings = HippoRAGSettings()

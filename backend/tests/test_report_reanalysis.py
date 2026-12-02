@@ -179,6 +179,43 @@ class ReportReanalysisTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("different model", raised.exception.detail)
         get_executor.assert_not_called()
 
+    async def test_reembed_uses_saved_segments_and_finishes_without_assessment(self):
+        self.pdf_path.unlink()
+        executor = _InlineExecutor()
+        encoder, _ = _pipeline_spies()
+        with (
+            patch.object(report_service.file_manager, "get_file_info", return_value=self.file_info) as lookup,
+            patch.object(report_service.file_manager, "load_report_artifacts", return_value=_valid_artifacts()) as load,
+            patch.object(report_service, "_patch_file_metadata", return_value=True),
+            patch.object(report_service, "get_report_job_executor", return_value=executor),
+            patch.object(report_service, "rebuild_report_embeddings") as rebuild,
+            patch.object(report_service, "_sync_reanalyze_report_body") as analyze,
+            patch.dict(report_service.system_components, {"report_encoder": encoder}),
+        ):
+            accepted = await report_service.reembed_report("report-1", user_id=7)
+
+        lookup.assert_called_once_with("report-1", user_id=7)
+        load.assert_called_once_with("report-1", segments_only=True)
+        rebuild.assert_called_once()
+        self.assertIs(rebuild.call_args.kwargs["embedder"], encoder.embedder)
+        analyze.assert_not_called()
+        encoder.encode_pdf.assert_not_called()
+        self.assertTrue(accepted["embeddings_only"])
+        result = report_jobs.snapshot_report_job(accepted["job_id"])
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(result["result"]["embeddings_only"])
+
+    async def test_reembed_rejects_missing_segments(self):
+        with (
+            patch.object(report_service.file_manager, "get_file_info", return_value=self.file_info),
+            patch.object(report_service.file_manager, "load_report_artifacts", return_value=None),
+            patch.object(report_service, "get_report_job_executor") as executor,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await report_service.reembed_report("report-1", user_id=7)
+        self.assertEqual(raised.exception.status_code, 409)
+        executor.assert_not_called()
+
     async def test_reprocess_rejects_an_active_reanalysis_job(self):
         active = report_jobs.create_report_job(
             file_id="report-1",

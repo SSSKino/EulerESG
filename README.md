@@ -1,6 +1,6 @@
 # EulerESG
 
-EulerESG is an evidence-grounded ESG disclosure analysis system. It routes each PDF page between native-text extraction and PaddleOCR-VL multimodal parsing based on page quality, then combines vector retrieval, keyword retrieval, Qwen3 reranking, and a remote LLM to produce metric-level disclosure status, values, units, years, page numbers, and evidence provenance. Embedding and reranking can each use a local model or the Qianwen AI Platform.
+EulerESG is an evidence-grounded ESG disclosure analysis system. It uses native-text extraction and PaddleOCR-VL by default, or hosted Qwen3.5-OCR when enabled. It combines vector retrieval, keyword retrieval, Qwen3 reranking, and a remote LLM to produce metric-level disclosure status, values, units, years, page numbers, and evidence provenance. Embedding and reranking can each use a local model or the Qianwen AI Platform.
 
 The repository supports single-report analysis, aggregated analysis across multiple reports from the same company, cross-report comparison, disclosure graphs, standards browsing, and report-grounded question answering.
 
@@ -15,7 +15,7 @@ The architecture in the diagram maps to the current code as follows:
 | Layer or engine | Current implementation | Main code |
 | --- | --- | --- |
 | Data layer | SASB, GRI, and CDP metric libraries; SASB retrieval profiles; uploaded PDFs; parsed segments; embeddings; file and company metadata; chat history | [`backend/data`](backend/data), [`file_manager.py`](backend/src/esg_encoding/file_manager.py), [`company_registry.py`](backend/src/esg_encoding/company_registry.py) |
-| Extraction and normalization | Lossless PDF splitting, PaddleOCR-VL multimodal parsing, table repair, unit and value candidates, and internal PDF link attachment | [`content_extractor.py`](backend/src/esg_encoding/content_extractor.py), [`backend/paddleocr_vl`](backend/paddleocr_vl) |
+| Extraction and normalization | PaddleOCR-VL or Qwen3.5-OCR, table and value normalization, and internal PDF link attachment | [`content_extractor.py`](backend/src/esg_encoding/content_extractor.py), [`qianwen_ocr.py`](backend/src/esg_encoding/qianwen_ocr.py), [`backend/paddleocr_vl`](backend/paddleocr_vl) |
 | Retrieval engine | Code, alias, BM25, vector, HippoRAG, and internal-link candidate fusion; evidence qualification; dynamic TopK; Qwen3 Reranker | [`retrieval`](backend/src/esg_encoding/retrieval), [`dual_channel.py`](backend/src/esg_encoding/retrieval/dual_channel.py) |
 | Classification and value resolution | Deterministic direct-disclosure rules, shared-Code disambiguation, annual value extraction, evidence chunking, and three-level disclosure classification | [`disclosure_inference.py`](backend/src/esg_encoding/disclosure_inference.py) |
 | Cross-report analysis | Metric alignment, report/company/year comparisons, and disclosure-record aggregation | [`cross_analysis.py`](backend/src/esg_encoding/cross_analysis.py), [`cross_analysis_service.py`](backend/src/esg_encoding/services/cross_analysis_service.py) |
@@ -349,7 +349,7 @@ Detailed frontend data flow:
 | `backend` | FastAPI, report jobs, retrieval, disclosure inference, chat, and graphs | Host `8000`, GPU |
 | `frontend` | Next.js user interface | Host `3001` |
 
-The current [`vllm_config.yaml`](backend/paddleocr_vl/vllm_config.yaml) targets an RTX 3090 with 24 GB of VRAM. PaddleOCR-VL and the local retrieval models share the GPU. Hosted retrieval models run on Qianwen, while OCR still uses the local GPU. Use steady-state GPU utilization, queue depth, and OOM events to tune smaller GPUs.
+The current [`vllm_config.yaml`](backend/paddleocr_vl/vllm_config.yaml) targets an RTX 3090 with 24 GB of VRAM. PaddleOCR-VL and local retrieval models share the GPU. Hosted OCR and retrieval stages run on Qianwen. Use steady-state GPU utilization, queue depth, and OOM events to tune smaller GPUs.
 
 ### Two Different Batch Concepts
 
@@ -417,6 +417,26 @@ LLM_MODEL="your-model-name"
 
 Keep API keys in the backend environment.
 
+### Optional Qwen3.5-OCR
+
+Set these variables in `backend/config/.env` to route new uploads and explicit PDF reprocessing through the [Qwen3.5-OCR API](https://platform.qianwenai.com/docs/api-reference/specialized-models/qwen-ocr/openai). Embedding and reranker providers are unchanged.
+
+```dotenv
+REPORT_OCR_PROVIDER=qianwen
+QIANWEN_API_KEY=replace_with_your_platform_key
+QIANWEN_OCR_CONCURRENCY=4
+QIANWEN_OCR_DPI=200
+QIANWEN_OCR_PAGE_TIMEOUT_SECONDS=180
+```
+
+- The backend renders PDF pages locally and sends page images to Qianwen over HTTPS. It does not publish the PDF or follow external links. Only enable this mode for documents authorized for platform processing.
+- One request per page preserves physical PDF page numbers. Failed, empty, or truncated responses fail the report; an explicit no-readable-text result is recorded separately. Table text and internal link annotations feed the same downstream segments, embeddings, and assessment flow. Paddle-specific table repair and visual crops are not produced in this mode.
+- Keep `REPORT_OCR_PROVIDER=paddle` for the local default. To avoid starting Paddle services in hosted mode, use the overlay with Docker Compose 2.24.4 or later and explicitly select `backend frontend`:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.qianwen-ocr.yml up -d --build backend frontend
+```
+
 ### Optional Qianwen Retrieval Models
 
 The default providers are local Harrier and Qwen3-Reranker-4B. In `backend/config/.env`, set either provider to `qianwen` to use the platform for that stage. This example enables both.
@@ -432,7 +452,7 @@ QIANWEN_EMBEDDING_DIMENSIONS=2560
 - To use hosted reranking with existing local vectors, set `EMBEDDING_PROVIDER=local` and `RERANK_PROVIDER=qianwen`.
 - Hosted embedding defaults to `qwen3.7-text-embedding` at 2,560 dimensions. For an existing hosted deployment, update the model and dimension overrides to match the example or remove them to use the new defaults. If explicitly selecting `text-embedding-v4` or `text-embedding-v3`, omit the dimension override to use 1,024 dimensions. Hosted reranking uses `qwen3.7-text-rerank`. `DASHSCOPE_API_KEY` is accepted as a fallback for the platform key. The disclosure LLM still uses the independent `LLM_*` settings.
 - Enabled stages send their inputs to Qianwen over HTTPS. Embedding sends segment and query text. Reranking sends the shortlisted passages and query. HippoRAG has a separate `HIPPO_EMBEDDING_MODEL` setting.
-- After changing the embedding provider, model, or dimensions, use [Reprocess](#reprocess-vs-reanalyze) to regenerate vectors for existing reports. Changing only the reranker keeps saved vectors reusable.
+- After changing the embedding provider, model, or dimensions, use [Reembed](#report-rebuild-options) to regenerate vectors from existing OCR segments. Company analysis rebuilds incompatible vectors as needed. Changing only the reranker keeps saved vectors reusable.
 
 For an already running stack, run the model preflight again. Recreate the backend after preflight exits successfully and active report jobs have finished.
 
@@ -496,6 +516,7 @@ Except for registration, login, and health endpoints, business endpoints general
 | `GET /api/report-jobs/{job_id}/events` | SSE report progress |
 | `GET /api/files` | Reports owned by the current user |
 | `POST /api/reports/{file_id}/reprocess` | Rerun extraction and analysis |
+| `POST /api/reports/{file_id}/reembed` | Rebuild vectors from saved OCR segments without rerunning extraction or analysis |
 | `POST /api/reports/{file_id}/reanalyze` | Reuse valid artifacts and skip OCR |
 | `GET /api/assessment/{file_id}` | Single-report assessment |
 | `GET /api/companies/{company_id}/assessment` | Aggregated company assessment |
@@ -626,14 +647,15 @@ The example shows stable core semantics; actual Pydantic/JSON output is authorit
 
 `stale=true` means the report set changed and the old result remains readable, but a new aggregated assessment has not committed successfully. Clients must not label it as the latest version.
 
-### Reprocess vs. Reanalyze
+### Report Rebuild Options
 
 | Endpoint | Input | Runs PDF extraction | Use case |
 | --- | --- | --- | --- |
-| `POST /api/reports/{file_id}/reprocess` | Original PDF | Yes, with current page routing | Missing pages, table errors, OCR changes, embedding provider/model/dimension changes |
+| `POST /api/reports/{file_id}/reprocess` | Original PDF | Yes, with current page routing | Missing pages, table errors, or OCR changes |
+| `POST /api/reports/{file_id}/reembed` | Saved OCR segments | No | Embedding provider, model, or dimension changes; rebuilds missing vectors without changing assessments |
 | `POST /api/reports/{file_id}/reanalyze` | Compatible persisted segments and embeddings | No | Reranker, profile, TopK, LLM, or metric-rule changes |
 
-Both endpoints reject a second active job for the same report. `reanalyze` returns `409` when canonical artifacts are missing, their row mapping is invalid, or their embedding identity is incompatible. Reanalysis also requires valid framework and scope metadata.
+These endpoints reject a second active job for the same report. `reanalyze` returns `409` when canonical artifacts are missing, their row mapping is invalid, or their embedding identity is incompatible. Run `reembed` before `reanalyze` in that case if saved OCR segments are still valid. Reanalysis also requires valid framework and scope metadata.
 
 ### Cross Analysis Endpoint
 

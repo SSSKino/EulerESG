@@ -12,6 +12,7 @@ import numpy as np
 from ..auth.service import get_user_id_from_authorization
 from ..embedding_settings import embedding_artifact_matches, get_embedding_artifact_identity
 from ..gpu_model_lifecycle import with_backend_model_task
+from ..report_embeddings import rebuild_report_embeddings
 from ..retrieval.hipporag.hooks import warm_hipporag_after_upload
 from .report_jobs import (
     TERMINAL_STATUSES,
@@ -293,8 +294,7 @@ def _load_validated_report_artifacts(file_id: str) -> dict:
 
     Assessment-only reanalysis must never reconstruct missing embeddings.  A
     missing/corrupt artifact, or any ambiguity between segment rows and the
-    persisted NumPy matrix, is therefore a conflict that requires a full
-    reprocess instead of an implicit OCR/embedding fallback.
+    persisted NumPy matrix, is therefore a conflict, not an implicit rebuild.
     """
     model_name = getattr(system_components.get("config"), "embedding_model", None)
     artifacts = file_manager.load_report_artifacts(
@@ -304,11 +304,11 @@ def _load_validated_report_artifacts(file_id: str) -> dict:
     )
     if not artifacts:
         raise _report_artifact_conflict(
-            "Persisted report segments and embeddings are unavailable; reprocess the report first."
+            "Persisted report segments or embeddings are unavailable; try rebuilding embeddings first."
         )
     if not embedding_artifact_matches(artifacts.get("embedding_model"), model_name):
         raise _report_artifact_conflict(
-            "Persisted report embeddings use a different model or dimension; reprocess the report first."
+            "Persisted report embeddings use a different model or dimension; rebuild them using the report reembed endpoint."
         )
 
     segments = list(artifacts.get("segments") or [])
@@ -946,7 +946,7 @@ def _sync_upload_report_body(
 
         # Process PDF
         logger.info("Starting PDF processing...")
-        _emit_upload_progress(progress_cb, "pdf_processing", "Extracting report content with PaddleOCR-VL.", 8, file_id=file_info.get("file_id"))
+        _emit_upload_progress(progress_cb, "pdf_processing", "Reading document content.", 8, file_id=file_info.get("file_id"))
         encoder = system_components["report_encoder"]
         old_progress_cb = getattr(getattr(encoder, "extractor", None), "progress_callback", None)
         if getattr(encoder, "extractor", None) is not None:
@@ -1713,6 +1713,97 @@ async def reprocess_report(
         return _reprocess_report_locked(file_id, user_id)
 
 
+@with_backend_model_task("reembed_report")
+def _run_report_reembed_job(job_id: str, file_id: str, file_info: dict) -> None:
+    try:
+        if not _patch_file_metadata(
+            file_id, expected_job_id=job_id, job_id_field="reanalysis_job_id",
+            reanalysis_stage="embedding_rebuilding", reanalysis_progress=10,
+        ):
+            raise RuntimeError("Report embedding rebuild was superseded before it started.")
+        update_report_job(job_id, status="processing", stage="embedding_rebuilding", progress=10)
+        rebuild_report_embeddings(
+            file_id,
+            file_info,
+            manager=file_manager,
+            embedder=system_components["report_encoder"].embedder,
+            model_name=getattr(system_components.get("config"), "embedding_model", None),
+        )
+        current = system_components.get("current_report")
+        document = getattr(current, "document_content", None)
+        if current is not None and (
+            getattr(current, "document_id", None) == file_id
+            or (file_info.get("file_path") and getattr(document, "file_path", None) == file_info["file_path"])
+        ):
+            if system_components.get("current_report") is current:
+                system_components["current_report"] = None
+    except Exception as exc:
+        logger.exception(f"Report embedding rebuild failed: file_id={file_id}")
+        _patch_file_metadata(
+            file_id, expected_job_id=job_id, job_id_field="reanalysis_job_id",
+            reanalysis_job_id=None, reanalysis_stage="failed", reanalysis_progress=100,
+            reanalysis_error="Could not rebuild report embeddings.",
+        )
+        update_report_job(job_id, status="failed", stage="failed", progress=100, error=str(exc), event_type="error")
+        return
+    _patch_file_metadata(
+        file_id, expected_job_id=job_id, job_id_field="reanalysis_job_id",
+        reanalysis_job_id=None, reanalysis_stage="completed", reanalysis_progress=100, reanalysis_error=None,
+    )
+    update_report_job(
+        job_id, status="success", stage="completed", progress=100,
+        result={"file_id": file_id, "embeddings_only": True}, event_type="done",
+    )
+
+
+async def reembed_report(file_id: str, user_id: int = Depends(get_current_user)):
+    """Queue a vector-only rebuild, preserving saved OCR and assessments."""
+    with _report_reanalysis_lock:
+        file_info = file_manager.get_file_info(file_id, user_id=user_id)
+        if not file_info or file_info.get("file_type") != "report":
+            raise HTTPException(status_code=404, detail="Report not found or access denied")
+        _check_report_idle(file_info)
+        canonical_id = str(file_info.get("file_id") or file_id)
+        if not file_manager.load_report_artifacts(canonical_id, segments_only=True):
+            raise _report_artifact_conflict("Saved OCR segments are unavailable or inconsistent; reprocess the PDF first.")
+        job = _reserve_report_analysis_job(canonical_id, file_info, user_id)
+        get_report_job_executor().submit(_run_report_reembed_job, job["job_id"], canonical_id, dict(file_info))
+    return {
+        "status": "accepted",
+        "job_id": job["job_id"],
+        "file_id": canonical_id,
+        "report_id": canonical_id,
+        "embeddings_only": True,
+        "processing_status_url": f"/api/report-jobs/{job['job_id']}",
+        "events_url": f"/api/report-jobs/{job['job_id']}/events",
+    }
+
+
+def _check_report_idle(file_info: dict) -> None:
+    if str(file_info.get("status") or "").strip().lower() == "processing":
+        raise HTTPException(status_code=409, detail="Report is currently being processed")
+    for job_field in ("processing_job_id", "reanalysis_job_id"):
+        active_job_id = str(file_info.get(job_field) or "").strip()
+        active_job = snapshot_report_job(active_job_id) if active_job_id else None
+        if active_job and str(active_job.get("status") or "") not in TERMINAL_STATUSES:
+            raise HTTPException(status_code=409, detail="Report is currently being processed")
+
+
+def _reserve_report_analysis_job(file_id: str, file_info: dict, user_id: int) -> dict:
+    job = create_report_job(
+        file_id=file_id,
+        filename=str(file_info.get("safe_filename") or file_info.get("original_name") or file_id),
+        user_id=user_id,
+    )
+    if not _patch_file_metadata(
+        file_id, reanalysis_job_id=job["job_id"], reanalysis_stage="queued",
+        reanalysis_progress=0, reanalysis_error=None,
+    ):
+        update_report_job(job["job_id"], status="failed", stage="failed", progress=100, event_type="error")
+        raise HTTPException(status_code=500, detail="Could not reserve the report job.")
+    return job
+
+
 async def reanalyze_report(
     file_id: str,
     user_id: int = Depends(get_current_user),
@@ -1723,13 +1814,7 @@ async def reanalyze_report(
         if not file_info or file_info.get("file_type") != "report":
             raise HTTPException(status_code=404, detail="Report not found or access denied")
 
-        if str(file_info.get("status") or "").strip().lower() == "processing":
-            raise HTTPException(status_code=409, detail="Report is currently being processed")
-        for job_field in ("processing_job_id", "reanalysis_job_id"):
-            active_job_id = str(file_info.get(job_field) or "").strip()
-            active_job = snapshot_report_job(active_job_id) if active_job_id else None
-            if active_job and str(active_job.get("status") or "") not in TERMINAL_STATUSES:
-                raise HTTPException(status_code=409, detail="Report is currently being processed")
+        _check_report_idle(file_info)
 
         # Validate synchronously so the API returns 409 instead of accepting a
         # job that would silently regenerate or immediately fail on artifacts.
@@ -1738,22 +1823,7 @@ async def reanalyze_report(
 
         job_file_info = dict(file_info)
         canonical_file_id = str(job_file_info.get("file_id") or file_id)
-        job = create_report_job(
-            file_id=canonical_file_id,
-            filename=str(job_file_info.get("safe_filename") or job_file_info.get("original_name") or canonical_file_id),
-            user_id=user_id,
-        )
-        if not _patch_file_metadata(
-            canonical_file_id,
-            reanalysis_job_id=job["job_id"],
-            reanalysis_stage="queued",
-            reanalysis_progress=0,
-            reanalysis_error=None,
-        ):
-            raise HTTPException(
-                status_code=500,
-                detail="Could not reserve the report reanalysis job.",
-            )
+        job = _reserve_report_analysis_job(canonical_file_id, job_file_info, user_id)
         get_report_job_executor().submit(
             _run_report_reanalysis_job,
             job["job_id"],

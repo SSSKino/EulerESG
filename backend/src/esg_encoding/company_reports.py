@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Tuple
 
 import numpy as np
 
-from .embedding_settings import embedding_artifact_matches, get_embedding_artifact_identity
+from .embedding_settings import get_embedding_artifact_identity
 from .file_manager import file_manager
 from .models import DocumentContent, ReportContent, TextSegment
+from .report_embeddings import report_embeddings_are_current
 from .retrieval.metric_corpus import (
     MetricRetrievalCorpus,
     combine_metric_retrieval_corpora,
@@ -72,8 +73,10 @@ def _copy_segment(
 def build_company_report_content(
     company: Dict[str, Any],
     report_ids: Iterable[str] | None = None,
+    *,
+    rebuild_embeddings: Callable[[str, dict], None] | None = None,
 ) -> Tuple[ReportContent, List[Dict[str, Any]]]:
-    """Load and combine report artifacts without rerunning OCR or embeddings."""
+    """Combine saved reports, optionally rebuilding incompatible vectors."""
     company_id = str(company.get("company_id") or "").strip()
     if not company_id:
         raise ValueError("Company ID is required")
@@ -90,23 +93,30 @@ def build_company_report_content(
     content_revisions: List[int] = []
     source_extraction_diagnostics: Dict[str, Dict[str, Any]] = {}
 
-    for file_id in requested_ids:
-        file_info = file_manager.metadata.get("files", {}).get(file_id)
-        if not isinstance(file_info, dict):
-            raise ValueError(f"Report metadata is missing for {file_id}")
+    expected_model = get_embedding_artifact_identity()
+
+    def load_artifacts(file_id):
         try:
-            artifacts = file_manager.load_report_artifacts(
+            return file_manager.load_report_artifacts(
                 file_id,
                 include_metric_corpus=True,
+                expected_embedding_model=expected_model,
             )
         except TypeError:
             # Compatibility with lightweight test/extension doubles that still
             # implement the historical one-argument loader.
-            artifacts = file_manager.load_report_artifacts(file_id)
-        if not artifacts:
-            raise ValueError(f"Report artifacts are missing for {file_id}")
-        if not embedding_artifact_matches(artifacts.get("embedding_model")):
-            raise ValueError(f"Report {file_id} uses incompatible embeddings. Reprocess it before company analysis.")
+            return file_manager.load_report_artifacts(file_id)
+
+    for file_id in requested_ids:
+        file_info = file_manager.metadata.get("files", {}).get(file_id)
+        if not isinstance(file_info, dict):
+            raise ValueError(f"Report metadata is missing for {file_id}")
+        artifacts = load_artifacts(file_id)
+        if not report_embeddings_are_current(artifacts) and rebuild_embeddings is not None:
+            rebuild_embeddings(file_id, file_info)
+            artifacts = load_artifacts(file_id)
+        if not report_embeddings_are_current(artifacts):
+            raise ValueError(f"Report {file_id} requires a vector rebuild before company analysis.")
         try:
             content_revisions.append(
                 max(1, int(artifacts.get("content_revision", 1) or 1))

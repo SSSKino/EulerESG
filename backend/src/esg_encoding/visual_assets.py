@@ -853,13 +853,15 @@ def invalidate_visual_manifest(pdf_path: str | Path) -> None:
 def write_empty_visual_manifest(
     pdf_path: str | Path,
     pages: list[dict[str, Any]] | None = None,
+    *,
+    parser_schema: str = "adaptive-native-v1",
 ) -> None:
-    """Atomically clear stale OCR visuals after an all-native parse."""
+    """Atomically clear stale OCR visuals after a parse without crops."""
     destination = visual_asset_dir(pdf_path)
     destination.mkdir(parents=True, exist_ok=True)
     manifest = {
         "version": 4,
-        "parser_schema": "adaptive-native-v1",
+        "parser_schema": parser_schema,
         "pages": sorted(list(pages or []), key=lambda item: int(item.get("page_number") or 1)),
         "blocks": [],
         "assets": [],

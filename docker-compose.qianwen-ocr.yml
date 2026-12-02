@@ -1,0 +1,12 @@
+services:
+  backend-model-init:
+    environment:
+      REPORT_OCR_PROVIDER: qianwen
+  backend:
+    environment:
+      REPORT_OCR_PROVIDER: qianwen
+    depends_on: !override
+      redis:
+        condition: service_healthy
+      backend-model-init:
+        condition: service_completed_successfully
