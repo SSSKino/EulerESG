@@ -381,6 +381,7 @@ def _get_report_content(file_id: str) -> ReportContent:
         file_path=str((UPLOADS_DIR / "files" / f"{file_id}.pdf")),
         segments=seg_models,
         markdown_content="\n\n".join([s.content for s in seg_models[:800]]),
+        extraction_diagnostics=dict(art.extraction_diagnostics or {}),
     )
     rc = ReportContent(document_id=str(file_id), document_content=doc, embeddings=[])
     _report_content_cache[file_id] = rc
@@ -429,6 +430,7 @@ class ReportArtifacts:
     segment_by_id: Dict[str, Dict]
     segment_ids: List[str]
     embeddings: np.ndarray  # normalized float32 (N,D)
+    extraction_diagnostics: Optional[Dict] = None
 
 
 _artifact_cache: Dict[str, ReportArtifacts] = {}
@@ -440,6 +442,7 @@ def load_artifacts(file_id: str) -> ReportArtifacts:
 
     seg_path = EMB_DIR / f"{file_id}_segments.json"
     emb_path = EMB_DIR / f"{file_id}_embeddings.npz"
+    meta_path = EMB_DIR / f"{file_id}_embeddings_meta.json"
 
     if not seg_path.exists() or not emb_path.exists():
         raise FileNotFoundError(f"Missing embeddings artifacts for {file_id}. Expected {seg_path} and {emb_path}")
@@ -456,7 +459,37 @@ def load_artifacts(file_id: str) -> ReportArtifacts:
     norms[norms == 0] = 1.0
     emb_norm = emb / norms
 
-    art = ReportArtifacts(file_id=file_id, segments=segments, segment_by_id=segment_by_id, segment_ids=seg_ids, embeddings=emb_norm)
+    extraction_diagnostics: Dict = {}
+    if meta_path.exists():
+        try:
+            artifact_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            raw_diagnostics = artifact_meta.get("extraction_diagnostics")
+            if isinstance(raw_diagnostics, dict):
+                extraction_diagnostics = dict(raw_diagnostics)
+        except Exception:
+            extraction_diagnostics = {}
+    if not extraction_diagnostics:
+        file_info = (
+            file_manager.metadata.get("files", {}).get(file_id, {})
+            if isinstance(getattr(file_manager, "metadata", None), dict)
+            else {}
+        )
+        raw_diagnostics = (
+            file_info.get("extraction_diagnostics")
+            if isinstance(file_info, dict)
+            else None
+        )
+        if isinstance(raw_diagnostics, dict):
+            extraction_diagnostics = dict(raw_diagnostics)
+
+    art = ReportArtifacts(
+        file_id=file_id,
+        segments=segments,
+        segment_by_id=segment_by_id,
+        segment_ids=seg_ids,
+        embeddings=emb_norm,
+        extraction_diagnostics=extraction_diagnostics,
+    )
     _artifact_cache[file_id] = art
     return art
 

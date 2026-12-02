@@ -13,6 +13,7 @@ import { useEnsureReportFiles } from "@/hooks/useEnsureReportFiles";
 import { warmAppRoute } from "@/lib/routeWarmup";
 
 const REPORT_CATALOG_MODE: ReportCatalogMode = "single";
+const DASHBOARD_WARMUP_TIMEOUT_MS = 2_000;
 
 const warmPDFPreviewAssets = () => {
   void import("./PDFChatViewer").catch(() => undefined);
@@ -25,13 +26,24 @@ const warmPDFPreviewAssets = () => {
   document.head.appendChild(workerPrefetch);
 };
 
+const scheduleDashboardWarmup = (task: () => void) => {
+  if (typeof window.requestIdleCallback === "function") {
+    const idleId = window.requestIdleCallback(task, {
+      timeout: DASHBOARD_WARMUP_TIMEOUT_MS,
+    });
+    return () => window.cancelIdleCallback(idleId);
+  }
+  const timer = window.setTimeout(task, DASHBOARD_WARMUP_TIMEOUT_MS);
+  return () => window.clearTimeout(timer);
+};
+
 export default function PDFViewer() {
   const router = useRouter();
   const [selectedRows, setSelectedRows] = useState<File[]>([]);
   useEnsureReportFiles();
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    return scheduleDashboardWarmup(() => {
       warmAppRoute(router, "/dashboard/chat");
       if (process.env.NODE_ENV !== "test") {
         void import("./ChatView").catch(() => undefined);
@@ -39,8 +51,7 @@ export default function PDFViewer() {
         // only after both dynamic component chunks have executed.
         warmPDFPreviewAssets();
       }
-    }, 400);
-    return () => window.clearTimeout(timer);
+    });
   }, [router]);
 
   const handleChatClick = useCallback((file: File) => {

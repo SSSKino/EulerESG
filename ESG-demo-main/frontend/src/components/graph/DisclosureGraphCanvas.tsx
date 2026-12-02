@@ -641,6 +641,8 @@ const DisclosureGraphCanvas = memo(forwardRef<
   const prefersReducedMotionRef = useRef(prefersReducedMotion);
   prefersReducedMotionRef.current = prefersReducedMotion;
   const elementMotionEnabledRef = useRef(false);
+  const liveForceEnabledRef = useRef(false);
+  liveForceEnabledRef.current = !prefersReducedMotion && data.nodes.length <= 350;
   const [renderError, setRenderError] = useState<string | null>(null);
   const [hoverCard, setHoverCard] = useState<HoverCard | null>(null);
 
@@ -933,11 +935,7 @@ const DisclosureGraphCanvas = memo(forwardRef<
     ],
   );
 
-  const graphDensityTier = data.nodes.length > 500 || data.edges.length > 900
-    ? "dense"
-    : data.nodes.length > 350
-      ? "medium"
-      : "normal";
+  const isDenseGraph = data.nodes.length > 500 || data.edges.length > 900;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -947,10 +945,8 @@ const DisclosureGraphCanvas = memo(forwardRef<
     let disposed = false;
     renderedDataRef.current = initialData;
     renderedLayoutRef.current = initialLayout;
-    const isDenseGraph = graphDensityTier === "dense";
     const motionEnabled = !prefersReducedMotion;
     const elementMotionEnabled = motionEnabled && !isDenseGraph;
-    const liveForceEnabled = motionEnabled && initialData.nodes.length <= 350;
     elementMotionEnabledRef.current = elementMotionEnabled;
     const shouldRestoreViewport = lastResetNonceRef.current === resetNonce;
     if (!shouldRestoreViewport) {
@@ -1420,7 +1416,7 @@ const DisclosureGraphCanvas = memo(forwardRef<
             type: "drag-element-force",
             enable: (event: unknown) => (
               layoutRef.current === "force" &&
-              liveForceEnabled &&
+              liveForceEnabledRef.current &&
               !layoutPausedRef.current &&
               !isShiftModifiedGesture(event)
             ),
@@ -1433,7 +1429,7 @@ const DisclosureGraphCanvas = memo(forwardRef<
             enable: (event: unknown) => (
               (
                 layoutRef.current !== "force" ||
-                !liveForceEnabled ||
+                !liveForceEnabledRef.current ||
                 layoutPausedRef.current
               ) &&
               !isShiftModifiedGesture(event)
@@ -1752,7 +1748,7 @@ const DisclosureGraphCanvas = memo(forwardRef<
       graph.destroy();
     };
   }, [
-    graphDensityTier,
+    isDenseGraph,
     graphRevision,
     onEdgeSelect,
     onFocusDegreeChange,

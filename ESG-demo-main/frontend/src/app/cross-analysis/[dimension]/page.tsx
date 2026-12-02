@@ -873,6 +873,29 @@ const handleSelectTertiary = useCallback(
     return charts;
   }, [records, reportChartSlots, t]);
 
+  const handleViewEvidence = useCallback((row: {
+    fileId?: string;
+    page?: number | null;
+    report: string;
+  }) => {
+    if (!row.fileId) {
+      console.warn("No file_id found for row:", row);
+      return;
+    }
+    const evidenceParams = new URLSearchParams({
+      file_id: row.fileId,
+      name: row.report || t("crossAnalysis.evidence.defaultName"),
+    });
+    if (row.page !== null && row.page !== undefined) {
+      evidenceParams.set("page", String(row.page));
+    }
+    window.open(
+      `/cross-analysis/evidence?${evidenceParams.toString()}`,
+      "_blank",
+      "noopener,noreferrer",
+    );
+  }, [t]);
+
   return (
     <div className="min-h-screen bg-gradient-to-b from-[#F8FAFC] to-[#FFFFFF] p-6 w-full">
       {ids.length < 2 ? (
@@ -966,22 +989,7 @@ const handleSelectTertiary = useCallback(
               ) : newTableData.length > 0 ? (
                 <NewDataTable
                   data={newTableData}
-                  onViewEvidence={(row) => {
-                    // 跳转到证据页面
-                    if (row.fileId) {
-                      const params = new URLSearchParams({
-                        file_id: row.fileId,
-                        name: row.report || t("crossAnalysis.evidence.defaultName"),
-                      });
-                      if (row.page !== null && row.page !== undefined) {
-                        params.set("page", String(row.page));
-                      }
-                      // Open in a new tab (do not replace the current Cross Analysis view)
-                      window.open(`/cross-analysis/evidence?${params.toString()}`, "_blank", "noopener,noreferrer");
-                    } else {
-                      console.warn("No file_id found for row:", row);
-                    }
-                  }}
+                  onViewEvidence={handleViewEvidence}
                 />
               ) : (
                 <div className="bg-white rounded-2xl shadow-sm p-6 text-center text-[#64748B]">

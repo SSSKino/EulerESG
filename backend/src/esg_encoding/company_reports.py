@@ -87,6 +87,7 @@ def build_company_report_content(
     metric_corpora: List[MetricRetrievalCorpus] = []
     complete_metric_corpus = True
     content_revisions: List[int] = []
+    source_extraction_diagnostics: Dict[str, Dict[str, Any]] = {}
 
     for file_id in requested_ids:
         file_info = file_manager.metadata.get("files", {}).get(file_id)
@@ -109,6 +110,9 @@ def build_company_report_content(
             )
         except (TypeError, ValueError):
             content_revisions.append(1)
+        raw_diagnostics = artifacts.get("extraction_diagnostics")
+        if isinstance(raw_diagnostics, dict) and raw_diagnostics:
+            source_extraction_diagnostics[str(file_id)] = dict(raw_diagnostics)
 
         report_name = str(file_info.get("original_name") or file_id)
         report_year = _safe_year(file_info.get("report_year"))
@@ -173,6 +177,14 @@ def build_company_report_content(
         file_path=f"company:{company_id}",
         segments=all_segments,
         content_revision=max(content_revisions or [1]),
+        extraction_diagnostics=(
+            {
+                "schema_version": 1,
+                "source_report_diagnostics": source_extraction_diagnostics,
+            }
+            if source_extraction_diagnostics
+            else {}
+        ),
         markdown_content=markdown,
         created_at=datetime.now(),
     )

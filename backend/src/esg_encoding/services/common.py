@@ -1137,6 +1137,15 @@ def _load_specific_report_context(file_id: str):
                     document_id=file_id,
                     file_path=str(pdf_path_str or ""),
                     segments=segments,
+                    content_revision=max(
+                        1,
+                        int(art.get("content_revision", 1) or 1),
+                    ),
+                    extraction_diagnostics=(
+                        dict(art.get("extraction_diagnostics") or {})
+                        if isinstance(art.get("extraction_diagnostics"), dict)
+                        else {}
+                    ),
                     markdown_content=markdown_text,
                 )
                 report_content_obj = ReportContent(
@@ -1487,14 +1496,36 @@ ESG合规评估总结:
             # 创建DocumentContent
             original_file_path = ""
             original_markdown = ""
+            original_content_revision = 1
+            original_extraction_diagnostics = {}
             if hasattr(report_content, 'document_content') and report_content.document_content:
                 original_file_path = report_content.document_content.file_path
                 original_markdown = getattr(report_content.document_content, 'markdown_content', '')
+                original_content_revision = max(
+                    1,
+                    int(
+                        getattr(
+                            report_content.document_content,
+                            'content_revision',
+                            1,
+                        )
+                        or 1
+                    ),
+                )
+                raw_diagnostics = getattr(
+                    report_content.document_content,
+                    'extraction_diagnostics',
+                    {},
+                )
+                if isinstance(raw_diagnostics, dict):
+                    original_extraction_diagnostics = dict(raw_diagnostics)
             
             document_content = DocumentContent(
                 document_id=f"enhanced_{assessment.report_id}",
                 file_path=original_file_path,
                 segments=text_segments,
+                content_revision=original_content_revision,
+                extraction_diagnostics=original_extraction_diagnostics,
                 markdown_content=original_markdown
             )
             

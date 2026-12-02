@@ -1100,6 +1100,166 @@ class RetrievalNoiseControlTests(unittest.TestCase):
         self.assertIn(value_cell.segment_id, analysis.evidence_segments)
         llm_create.assert_not_called()
 
+    def test_year_sensitive_exact_code_row_keeps_searching_for_other_table_years(self):
+        code = "TC-SI-330a.2"
+        metric = _metric(
+            "employee-engagement",
+            code,
+            "Employee engagement as a percentage",
+            "Percentage (%)",
+        )
+        row = _table_segment(
+            "engagement-current-row",
+            "table_row",
+            f"Employee engagement as a percentage | FY2024: 87% | SASB {code}",
+            page=108,
+            table_id="engagement-table",
+            row_index=6,
+            row_header="Employee engagement as a percentage",
+        )
+        value_cell = _table_segment(
+            "engagement-current-value",
+            "table_cell",
+            "FY2024: 87%",
+            page=108,
+            table_id="engagement-table",
+            row_index=6,
+            col_index=1,
+            row_header="Employee engagement as a percentage",
+            col_header="FY2024",
+            value_text="87%",
+        )
+        code_cell = _table_segment(
+            "engagement-current-code",
+            "table_cell",
+            f"SASB {code}",
+            page=108,
+            table_id="engagement-table",
+            row_index=6,
+            col_index=2,
+            col_header="Reference indices",
+            value_text=f"SASB {code}",
+        )
+        historical_row = _table_segment(
+            "engagement-history-row",
+            "table_row",
+            "Employee engagement history | FY2023: 84%",
+            page=108,
+            table_id="engagement-table",
+            row_index=7,
+            row_header="Employee engagement history",
+        )
+        historical_value = _table_segment(
+            "engagement-history-value",
+            "table_cell",
+            "FY2023: 84%",
+            page=108,
+            table_id="engagement-table",
+            row_index=7,
+            col_index=1,
+            col_header="FY2023",
+            value_text="84%",
+        )
+        report = _report(
+            [row, value_cell, code_cell, historical_row, historical_value]
+        )
+        config = ProcessingConfig(top_k=10)
+        object.__setattr__(config, "use_metric_retrieval_corpus", False)
+        object.__setattr__(config, "use_semantic_retrieval", False)
+        object.__setattr__(config, "use_reranker", True)
+        retriever = DualChannelRetriever(config)
+        retriever.keyword_retriever.search_exact_alias = Mock(return_value=[])
+        retriever.keyword_retriever.search_bm25 = Mock(return_value=[])
+        rerank = Mock(side_effect=lambda candidates, *_args, **_kwargs: list(candidates))
+        retriever.semantic_retriever.rerank_candidates = rerank
+
+        result = retriever.retrieve_for_metric(report, metric)
+
+        rerank.assert_called_once()
+        self.assertGreater(result.rerank_pool_k, 0)
+        self.assertFalse(
+            any(
+                "pre_rerank_exact_code_data" in item.retrieval_type
+                for item in result.combined_results
+            )
+        )
+
+    def test_target_year_allows_exact_code_shortcut_with_other_table_years(self):
+        code = "TC-SI-330a.2"
+        metric = _metric(
+            "employee-engagement",
+            code,
+            "Employee engagement as a percentage",
+            "Percentage (%)",
+        )
+        metric.target_year = 2024
+        current = _table_segment(
+            "engagement-target-row",
+            "table_row",
+            f"Employee engagement as a percentage | FY24: 87% | SASB {code}",
+            page=108,
+            table_id="engagement-target-table",
+            row_index=6,
+            row_header="Employee engagement as a percentage",
+        )
+        current_value = _table_segment(
+            "engagement-target-value",
+            "table_cell",
+            "FY24: 87%",
+            page=108,
+            table_id="engagement-target-table",
+            row_index=6,
+            col_index=1,
+            col_header="FY24",
+            value_text="87%",
+        )
+        code_cell = _table_segment(
+            "engagement-target-code",
+            "table_cell",
+            f"SASB {code}",
+            page=108,
+            table_id="engagement-target-table",
+            row_index=6,
+            col_index=2,
+            col_header="Reference indices",
+            value_text=f"SASB {code}",
+        )
+        history = _table_segment(
+            "engagement-target-history",
+            "table_cell",
+            "FY23: 84%",
+            page=108,
+            table_id="engagement-target-table",
+            row_index=7,
+            col_index=1,
+            col_header="FY23",
+            value_text="84%",
+        )
+        report = _report([current, current_value, code_cell, history])
+        retriever = DualChannelRetriever(ProcessingConfig(top_k=10))
+        retriever.keyword_retriever.search_exact_alias = Mock(
+            side_effect=AssertionError("target-year shortcut should skip aliases")
+        )
+        retriever.keyword_retriever.search_bm25 = Mock(
+            side_effect=AssertionError("target-year shortcut should skip BM25")
+        )
+        retriever._search_linked_pages = Mock(
+            side_effect=AssertionError("target-year shortcut should skip links")
+        )
+        rerank = Mock(
+            side_effect=AssertionError("target-year shortcut should skip Qwen")
+        )
+        retriever.semantic_retriever.rerank_candidates = rerank
+
+        result = retriever.retrieve_for_metric(report, metric)
+
+        self.assertEqual(result.rerank_pool_k, 0)
+        self.assertIn(
+            "pre_rerank_exact_code_data",
+            result.combined_results[0].retrieval_type,
+        )
+        rerank.assert_not_called()
+
     def test_shared_code_exact_row_still_calls_qwen_rerank(self):
         code = "TC-SI-330a.3"
         metric = _metric(
@@ -1322,11 +1482,14 @@ class RetrievalNoiseControlTests(unittest.TestCase):
             page_number=19,
             position_y=1,
         )
-        target = TextSegment(
-            segment_id="target-page",
-            content="Employee engagement as a percentage: 87%",
-            page_number=20,
-            position_y=1,
+        target = _table_segment(
+            "target-page",
+            "table_row",
+            "Employee engagement as a percentage | FY2024: 87%",
+            page=20,
+            table_id="linked-engagement-table",
+            row_index=1,
+            row_header="Employee engagement as a percentage",
         )
         continuation = TextSegment(
             segment_id="continuation-page",
@@ -1409,6 +1572,166 @@ class RetrievalNoiseControlTests(unittest.TestCase):
         self.assertEqual(result.semantic_results, [])
         self.assertTrue(
             all("linked_page" in item.retrieval_type for item in result.combined_results)
+        )
+
+    def test_generic_linked_candidate_continues_whole_report_retrieval(self):
+        metric = self._metric_with_topic()
+        source = _table_segment(
+            "generic-link-source",
+            "table_row",
+            f"Reporting frameworks index | SASB {metric.metric_code}",
+            page=1,
+            links=[
+                {
+                    "link_type": "internal",
+                    "anchor_text": "Workforce survey details",
+                    "source_page": 1,
+                    "target_page": 20,
+                }
+            ],
+        )
+        generic_target = TextSegment(
+            segment_id="generic-link-target",
+            content="Workforce accountability survey response: 87%",
+            page_number=20,
+            position_y=1,
+        )
+        global_data = TextSegment(
+            segment_id="whole-report-engagement",
+            content="Employee engagement as a percentage: 84% in FY2023",
+            page_number=50,
+            position_y=1,
+        )
+        report = _report([source, generic_target, global_data])
+        report.embeddings = [
+            SegmentEmbedding(segment_id=segment.segment_id, embedding=[0.1, 0.2])
+            for segment in (generic_target, global_data)
+        ]
+        config = ProcessingConfig(top_k=46)
+        object.__setattr__(config, "use_semantic_retrieval", True)
+        object.__setattr__(config, "use_reranker", True)
+        retriever = DualChannelRetriever(config)
+        retriever.keyword_retriever.search_exact_alias = Mock(return_value=[])
+        retriever.keyword_retriever.search_bm25 = Mock(return_value=[])
+        semantic_scopes = []
+
+        def fake_semantic(target_report, target_metric, semantic_expansion=None, apply_reranker=True):
+            ids = {
+                segment.segment_id
+                for segment in target_report.document_content.segments
+            }
+            semantic_scopes.append(ids)
+            selected = generic_target if ids == {generic_target.segment_id} else global_data
+            return [
+                RetrievalResult(
+                    segment_id=selected.segment_id,
+                    content=selected.content,
+                    page_number=selected.page_number,
+                    score=0.80,
+                    retrieval_type="semantic",
+                    metric_id=metric.metric_id,
+                )
+            ]
+
+        retriever.semantic_retriever.search_by_semantic = fake_semantic
+        retriever.semantic_retriever.rerank_candidates = Mock(
+            side_effect=lambda candidates, *_args, **_kwargs: list(candidates)
+        )
+
+        result = retriever.retrieve_for_metric(report, metric)
+
+        self.assertEqual(len(semantic_scopes), 2)
+        by_id = {item.segment_id: item for item in result.combined_results}
+        self.assertIn(global_data.segment_id, by_id)
+        self.assertNotIn(generic_target.segment_id, by_id)
+        self.assertIn(source.segment_id, by_id)
+        self.assertIn(
+            "link_fallback_code_context",
+            by_id[source.segment_id].retrieval_type,
+        )
+
+    def test_partial_year_linked_evidence_adds_bounded_whole_report_candidates(self):
+        metric = self._metric_with_topic()
+        source = _table_segment(
+            "partial-link-source",
+            "table_row",
+            f"Reporting frameworks index | SASB {metric.metric_code}",
+            page=1,
+            links=[
+                {
+                    "link_type": "internal",
+                    "anchor_text": "Employee engagement details",
+                    "source_page": 1,
+                    "target_page": 20,
+                }
+            ],
+        )
+        linked_value = TextSegment(
+            segment_id="linked-fy2024",
+            content="Employee engagement as a percentage: 87% in FY2024",
+            page_number=20,
+            position_y=1,
+        )
+        historical_value = TextSegment(
+            segment_id="whole-report-fy2023",
+            content="Employee engagement as a percentage: 84% in FY2023",
+            page_number=50,
+            position_y=1,
+        )
+        report = _report([source, linked_value, historical_value])
+        report.embeddings = [
+            SegmentEmbedding(segment_id=segment.segment_id, embedding=[0.1, 0.2])
+            for segment in (linked_value, historical_value)
+        ]
+        config = ProcessingConfig(top_k=46)
+        object.__setattr__(config, "use_semantic_retrieval", True)
+        object.__setattr__(config, "use_reranker", True)
+        retriever = DualChannelRetriever(config)
+        retriever.keyword_retriever.search_exact_alias = Mock(return_value=[])
+        retriever.keyword_retriever.search_bm25 = Mock(return_value=[])
+        semantic_scopes = []
+
+        def fake_semantic(target_report, target_metric, semantic_expansion=None, apply_reranker=True):
+            ids = {
+                segment.segment_id
+                for segment in target_report.document_content.segments
+            }
+            semantic_scopes.append(ids)
+            selected = (
+                [linked_value]
+                if ids == {linked_value.segment_id}
+                else [linked_value, historical_value]
+            )
+            return [
+                RetrievalResult(
+                    segment_id=segment.segment_id,
+                    content=segment.content,
+                    page_number=segment.page_number,
+                    score=0.80,
+                    retrieval_type="semantic",
+                    metric_id=metric.metric_id,
+                )
+                for segment in selected
+            ]
+
+        retriever.semantic_retriever.search_by_semantic = fake_semantic
+        retriever.semantic_retriever.rerank_candidates = Mock(
+            side_effect=lambda candidates, *_args, **_kwargs: list(candidates)
+        )
+        with patch.dict(
+            os.environ,
+            {"REPORT_LINK_WHOLE_REPORT_SUPPLEMENT_K": "8"},
+            clear=False,
+        ):
+            result = retriever.retrieve_for_metric(report, metric)
+
+        self.assertEqual(len(semantic_scopes), 2)
+        by_id = {item.segment_id: item for item in result.combined_results}
+        self.assertIn(linked_value.segment_id, by_id)
+        self.assertIn(historical_value.segment_id, by_id)
+        self.assertEqual(
+            [item.segment_id for item in result.semantic_results],
+            [historical_value.segment_id],
         )
 
     def test_unavailable_links_use_whole_report_and_retain_code_row(self):

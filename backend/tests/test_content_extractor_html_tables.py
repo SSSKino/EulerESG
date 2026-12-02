@@ -192,6 +192,261 @@ class HtmlTableSpanTests(unittest.TestCase):
         self.assertEqual(values["1"].header_path, ["Energy", "FY23"])
         self.assertEqual(values["2"].header_path, ["Energy", "FY24"])
 
+    def test_all_td_metric_year_header_is_inferred_from_independent_signals(self):
+        table = """
+        <table>
+          <tr><td>Metric</td><td>Unit</td><td>FY23</td><td>FY24</td></tr>
+          <tr><td>Energy consumed</td><td>GJ</td><td>10</td><td>12</td></tr>
+        </table>
+        """
+
+        segments = self.extractor._table_segments_from_markdown(
+            table,
+            document_id="doc",
+            page=1,
+            table_id="table-inferred-header",
+        )
+
+        rows = [segment for segment in segments if segment.segment_type == "table_row"]
+        self.assertEqual([row.structured_data["row_index"] for row in rows], [1])
+        value = next(
+            segment
+            for segment in segments
+            if segment.segment_type == "table_cell"
+            and segment.value_text == "12"
+        )
+        self.assertEqual(value.header_path, ["FY24"])
+        self.assertEqual(value.col_header, "FY24")
+        self.assertEqual(value.structured_data["year"], 2024)
+        self.assertEqual(value.unit, "GJ")
+        self.assertTrue(value.structured_data["header_inferred"])
+        self.assertFalse(value.structured_data["header_confirmed"])
+        self.assertEqual(
+            value.structured_data["header_source"],
+            "semantic_inference",
+        )
+        self.assertGreaterEqual(
+            value.structured_data["header_inference_confidence"],
+            0.9,
+        )
+        self.assertNotIn(
+            "missing_header",
+            value.structured_data["quality_reasons"],
+        )
+        self.assertEqual(
+            [
+                (cell["text"], cell["cell_role"], cell["header_level"])
+                for cell in value.structured_data["header_cells"]
+            ],
+            [
+                ("Metric", "column_header", 1),
+                ("Unit", "column_header", 1),
+                ("FY23", "column_header", 1),
+                ("FY24", "column_header", 1),
+            ],
+        )
+
+    def test_all_td_narrative_header_is_inferred_conservatively(self):
+        table = """
+        <table>
+          <tr><td>Material topic</td><td>Goal</td><td>Metric</td><td>Methodology</td></tr>
+          <tr><td colspan="4">Advancing sustainability</td></tr>
+          <tr><td>Climate</td><td>Reach net zero by 2050</td><td>Scope 1 emissions</td><td>Calculated under the GHG Protocol using the operational-control boundary.</td></tr>
+        </table>
+        """
+
+        segments = self.extractor._table_segments_from_markdown(
+            table,
+            document_id="doc",
+            page=1,
+            table_id="table-narrative-header",
+        )
+
+        methodology = next(
+            segment
+            for segment in segments
+            if segment.segment_type == "table_cell"
+            and segment.value_text.startswith("Calculated under")
+        )
+        self.assertEqual(methodology.header_path, ["Methodology"])
+        self.assertTrue(methodology.structured_data["header_inferred"])
+        self.assertIn(
+            "narrative_length_transition",
+            methodology.structured_data["header_inference_signals"],
+        )
+        self.assertIn(
+            "intervening_section_row",
+            methodology.structured_data["header_inference_signals"],
+        )
+        self.assertNotIn(
+            "missing_header",
+            methodology.structured_data["quality_reasons"],
+        )
+
+    def test_all_td_label_and_unit_header_is_inferred(self):
+        table = """
+        <table>
+          <tr><td>Greenhouse gas emissions scopes and categories</td><td>%</td></tr>
+          <tr><td>Scope 1 and 2</td><td>0.6%</td></tr>
+          <tr><td>Scope 3</td><td>99.4%</td></tr>
+        </table>
+        """
+
+        segments = self.extractor._table_segments_from_markdown(
+            table,
+            document_id="doc",
+            page=1,
+            table_id="table-label-unit-header",
+        )
+
+        value = next(
+            segment
+            for segment in segments
+            if segment.segment_type == "table_cell"
+            and segment.value_text == "0.6%"
+        )
+        self.assertEqual(value.header_path, ["%"])
+        self.assertTrue(value.structured_data["header_inferred"])
+        self.assertNotIn(
+            "missing_header",
+            value.structured_data["quality_reasons"],
+        )
+
+    def test_narrative_notes_year_is_not_bound_as_measurement_year(self):
+        table = """
+        <table>
+          <tr><td>Metric</td><td>FY24</td><td>Notes</td></tr>
+          <tr><td>Scope 1 emissions</td><td>10</td><td>Target is net zero by 2050.</td></tr>
+        </table>
+        """
+
+        segments = self.extractor._table_segments_from_markdown(
+            table,
+            document_id="doc",
+            page=1,
+            table_id="table-notes-year",
+        )
+
+        value = next(
+            segment
+            for segment in segments
+            if segment.segment_type == "table_cell" and segment.value_text == "10"
+        )
+        note = next(
+            segment
+            for segment in segments
+            if segment.segment_type == "table_cell"
+            and segment.value_text.startswith("Target is")
+        )
+        self.assertEqual(value.structured_data["year"], 2024)
+        self.assertNotIn("year", note.structured_data)
+
+    def test_all_td_spans_build_three_level_inferred_header_paths(self):
+        table = """
+        <table>
+          <tr><td rowspan="3">Facility</td><td colspan="4">Emissions</td></tr>
+          <tr><td colspan="2">Direct</td><td colspan="2">Indirect</td></tr>
+          <tr><td>FY23</td><td>FY24</td><td>FY23</td><td>FY24</td></tr>
+          <tr><td>Plant A</td><td>1</td><td>2</td><td>3</td><td>4</td></tr>
+        </table>
+        """
+
+        segments = self.extractor._table_segments_from_markdown(
+            table,
+            document_id="doc",
+            page=1,
+            table_id="table-inferred-multilevel",
+        )
+
+        rows = [segment for segment in segments if segment.segment_type == "table_row"]
+        self.assertEqual([row.structured_data["row_index"] for row in rows], [3])
+        values = {
+            segment.value_text: segment
+            for segment in segments
+            if segment.segment_type == "table_cell"
+            and segment.value_text in {"1", "2", "3", "4"}
+        }
+        self.assertEqual(
+            values["1"].header_path,
+            ["Emissions", "Direct", "FY23"],
+        )
+        self.assertEqual(
+            values["4"].header_path,
+            ["Emissions", "Indirect", "FY24"],
+        )
+        self.assertIn(
+            "spanning_header_hierarchy",
+            values["4"].structured_data["header_inference_signals"],
+        )
+
+    def test_structured_cell_roles_allow_narrative_all_td_header(self):
+        table = """
+        <table>
+          <tr>
+            <td data-cell-role="column_header" data-header-level="1">Metric</td>
+            <td data-cell-role="column_header" data-header-level="1">Description</td>
+          </tr>
+          <tr><td>Data privacy</td><td>Board oversight is documented.</td></tr>
+        </table>
+        """
+
+        segments = self.extractor._table_segments_from_markdown(
+            table,
+            document_id="doc",
+            page=1,
+            table_id="table-role-hints",
+        )
+
+        description = next(
+            segment
+            for segment in segments
+            if segment.segment_type == "table_cell"
+            and segment.value_text == "Board oversight is documented."
+        )
+        self.assertEqual(description.header_path, ["Description"])
+        self.assertEqual(
+            description.structured_data["header_source"],
+            "structured_cell_role",
+        )
+        self.assertEqual(
+            description.structured_data["header_inference_confidence"],
+            0.99,
+        )
+
+    def test_row_oriented_year_values_are_not_reclassified_as_headers(self):
+        table = """
+        <table>
+          <tr><td>FY24</td><td>10</td></tr>
+          <tr><td>FY23</td><td>9</td></tr>
+          <tr><td>FY22</td><td>8</td></tr>
+        </table>
+        """
+
+        segments = self.extractor._table_segments_from_markdown(
+            table,
+            document_id="doc",
+            page=1,
+            table_id="table-row-oriented-years",
+        )
+
+        rows = [segment for segment in segments if segment.segment_type == "table_row"]
+        self.assertEqual(
+            [row.structured_data["row_index"] for row in rows],
+            [0, 1, 2],
+        )
+        first_value = next(
+            segment
+            for segment in segments
+            if segment.segment_type == "table_cell"
+            and segment.value_text == "10"
+        )
+        self.assertEqual(first_value.header_path, [])
+        self.assertEqual(first_value.col_header, "Column 2")
+        self.assertIn(
+            "missing_header",
+            first_value.structured_data["quality_reasons"],
+        )
+
     def test_all_td_group_header_candidates_are_preserved_for_review(self):
         table = """
         <table>

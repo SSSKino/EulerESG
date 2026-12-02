@@ -1,7 +1,14 @@
 "use client";
 
 import { ChevronLeft, ChevronRight, Filter, X } from "lucide-react";
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { useT } from "@/i18n/useT";
 
@@ -33,19 +40,70 @@ function uniqSorted(arr: string[]) {
 
 type DropdownPosition = { top: number; left: number; width: number };
 
+type PaginationItem = number | "ellipsis-start" | "ellipsis-end";
+
+const ITEMS_PER_PAGE = 12;
+const MAX_VISIBLE_PAGE_ITEMS = 7;
+
+export function compactPaginationItems(
+  currentPage: number,
+  totalPages: number,
+): PaginationItem[] {
+  const total = Math.max(1, Math.floor(totalPages));
+  const current = Math.min(total, Math.max(1, Math.floor(currentPage)));
+  if (total <= MAX_VISIBLE_PAGE_ITEMS) {
+    return Array.from({ length: total }, (_, index) => index + 1);
+  }
+
+  const pages = new Set<number>([1, total, current - 1, current, current + 1]);
+  if (current <= 4) {
+    for (let page = 2; page <= 5; page += 1) pages.add(page);
+  }
+  if (current >= total - 3) {
+    for (let page = total - 4; page < total; page += 1) pages.add(page);
+  }
+
+  const ordered = [...pages]
+    .filter((page) => page >= 1 && page <= total)
+    .sort((left, right) => left - right);
+  const items: PaginationItem[] = [];
+  ordered.forEach((page, index) => {
+    const previous = ordered[index - 1];
+    if (previous !== undefined && page - previous > 1) {
+      items.push(previous === 1 ? "ellipsis-start" : "ellipsis-end");
+    }
+    items.push(page);
+  });
+  return items;
+}
+
 function useDropdownPosition(open: boolean, anchorRef: React.RefObject<HTMLElement>, width = 248) {
   const [pos, setPos] = useState<DropdownPosition>({ top: 0, left: 0, width });
 
   useLayoutEffect(() => {
     if (!open || !anchorRef.current || typeof window === "undefined") return;
 
+    let updateFrame = 0;
+
     const update = () => {
-      const rect = anchorRef.current!.getBoundingClientRect();
-      const desiredWidth = width;
-      const maxLeft = Math.max(12, window.innerWidth - desiredWidth - 12);
-      const left = Math.min(Math.max(12, rect.left), maxLeft);
-      const top = rect.bottom + 8;
-      setPos({ top, left, width: desiredWidth });
+      if (updateFrame) return;
+      updateFrame = window.requestAnimationFrame(() => {
+        updateFrame = 0;
+        const anchor = anchorRef.current;
+        if (!anchor) return;
+        const rect = anchor.getBoundingClientRect();
+        const desiredWidth = width;
+        const maxLeft = Math.max(12, window.innerWidth - desiredWidth - 12);
+        const left = Math.min(Math.max(12, rect.left), maxLeft);
+        const top = rect.bottom + 8;
+        setPos((current) => (
+          current.top === top
+          && current.left === left
+          && current.width === desiredWidth
+            ? current
+            : { top, left, width: desiredWidth }
+        ));
+      });
     };
 
     update();
@@ -54,6 +112,7 @@ function useDropdownPosition(open: boolean, anchorRef: React.RefObject<HTMLEleme
     return () => {
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update, true);
+      if (updateFrame) window.cancelAnimationFrame(updateFrame);
     };
   }, [open, anchorRef, width]);
 
@@ -67,7 +126,12 @@ type MultiFilterProps = {
   onChange: (next: string[]) => void;
 };
 
-function MultiSelectFilter({ ariaLabel, options, selected, onChange }: MultiFilterProps) {
+const MultiSelectFilter = React.memo(function MultiSelectFilter({
+  ariaLabel,
+  options,
+  selected,
+  onChange,
+}: MultiFilterProps) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement | null>(null);
@@ -150,7 +214,7 @@ function MultiSelectFilter({ ariaLabel, options, selected, onChange }: MultiFilt
         : null}
     </div>
   );
-}
+});
 
 type TextFilterProps = {
   ariaLabel: string;
@@ -158,7 +222,11 @@ type TextFilterProps = {
   onChange: (next: string) => void;
 };
 
-function TextFilter({ ariaLabel, value, onChange }: TextFilterProps) {
+const TextFilter = React.memo(function TextFilter({
+  ariaLabel,
+  value,
+  onChange,
+}: TextFilterProps) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement | null>(null);
@@ -230,20 +298,11 @@ function TextFilter({ ariaLabel, value, onChange }: TextFilterProps) {
         : null}
     </div>
   );
-}
+});
 
-export function NewDataTable({ data, onViewEvidence }: NewDataTableProps) {
+function NewDataTableInner({ data, onViewEvidence }: NewDataTableProps) {
   const { t } = useT();
   const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 12;
-
-  const reportOptions = useMemo(() => uniqSorted(data.map((d) => norm(d.report))), [data]);
-  const metricOptions = useMemo(() => uniqSorted(data.map((d) => norm(d.metric))), [data]);
-  const yearOptions = useMemo(
-    () => Array.from(new Set(data.map((d) => String(d.year)).filter(Boolean))).sort((a, b) => Number(a) - Number(b)),
-    [data]
-  );
-  const unitOptions = useMemo(() => uniqSorted(data.map((d) => norm(d.unit))), [data]);
 
   const [reportFilter, setReportFilter] = useState<string[]>([]);
   const [metricFilter, setMetricFilter] = useState<string[]>([]);
@@ -251,36 +310,75 @@ export function NewDataTable({ data, onViewEvidence }: NewDataTableProps) {
   const [unitFilter, setUnitFilter] = useState<string[]>([]);
   const [detailQuery, setDetailQuery] = useState<string>("");
   const [valueQuery, setValueQuery] = useState<string>("");
+  const deferredDetailQuery = useDeferredValue(detailQuery);
+  const deferredValueQuery = useDeferredValue(valueQuery);
+
+  const indexedData = useMemo(() => data.map((row) => {
+    const report = norm(row.report);
+    const metric = norm(row.metric);
+    const year = String(row.year);
+    const unit = norm(row.unit);
+    return {
+      row,
+      report,
+      metric,
+      year,
+      unit,
+      detailSearch: `${norm(row.detail)} ${metric}`.toLowerCase(),
+      valueSearch: `${norm(row.value)} ${unit}`.toLowerCase(),
+    };
+  }), [data]);
+
+  const { reportOptions, metricOptions, yearOptions, unitOptions } = useMemo(() => ({
+    reportOptions: uniqSorted(indexedData.map((item) => item.report)),
+    metricOptions: uniqSorted(indexedData.map((item) => item.metric)),
+    yearOptions: Array.from(new Set(indexedData.map((item) => item.year).filter(Boolean)))
+      .sort((left, right) => Number(left) - Number(right)),
+    unitOptions: uniqSorted(indexedData.map((item) => item.unit)),
+  }), [indexedData]);
+
+  const reportSelection = useMemo(() => new Set(reportFilter), [reportFilter]);
+  const metricSelection = useMemo(() => new Set(metricFilter), [metricFilter]);
+  const yearSelection = useMemo(() => new Set(yearFilter), [yearFilter]);
+  const unitSelection = useMemo(() => new Set(unitFilter), [unitFilter]);
 
   useEffect(() => setCurrentPage(1), [data.length]);
   useEffect(() => setCurrentPage(1), [reportFilter, metricFilter, yearFilter, unitFilter, detailQuery, valueQuery]);
 
   const filteredData = useMemo(() => {
-    const dq = detailQuery.trim().toLowerCase();
-    const vq = valueQuery.trim().toLowerCase();
+    const detailNeedle = deferredDetailQuery.trim().toLowerCase();
+    const valueNeedle = deferredValueQuery.trim().toLowerCase();
 
-    return data.filter((row) => {
-      if (reportFilter.length && !reportFilter.includes(norm(row.report))) return false;
-      if (metricFilter.length && !metricFilter.includes(norm(row.metric))) return false;
-      if (yearFilter.length && !yearFilter.includes(String(row.year))) return false;
-      if (unitFilter.length && !unitFilter.includes(norm(row.unit))) return false;
-
-      if (dq) {
-        const hay = `${norm(row.detail)} ${norm(row.metric)}`.toLowerCase();
-        if (!hay.includes(dq)) return false;
-      }
-      if (vq) {
-        const hay = `${norm(row.value)} ${norm(row.unit)}`.toLowerCase();
-        if (!hay.includes(vq)) return false;
-      }
+    return indexedData.filter((item) => {
+      if (reportSelection.size && !reportSelection.has(item.report)) return false;
+      if (metricSelection.size && !metricSelection.has(item.metric)) return false;
+      if (yearSelection.size && !yearSelection.has(item.year)) return false;
+      if (unitSelection.size && !unitSelection.has(item.unit)) return false;
+      if (detailNeedle && !item.detailSearch.includes(detailNeedle)) return false;
+      if (valueNeedle && !item.valueSearch.includes(valueNeedle)) return false;
       return true;
-    });
-  }, [data, reportFilter, metricFilter, yearFilter, unitFilter, detailQuery, valueQuery]);
+    }).map((item) => item.row);
+  }, [
+    deferredDetailQuery,
+    deferredValueQuery,
+    indexedData,
+    metricSelection,
+    reportSelection,
+    unitSelection,
+    yearSelection,
+  ]);
 
-  const totalPages = Math.ceil(filteredData.length / itemsPerPage) || 1;
-  const startIndex = (currentPage - 1) * itemsPerPage;
-  const endIndex = startIndex + itemsPerPage;
-  const currentData = filteredData.slice(startIndex, endIndex);
+  const totalPages = Math.ceil(filteredData.length / ITEMS_PER_PAGE) || 1;
+  const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
+  const endIndex = startIndex + ITEMS_PER_PAGE;
+  const currentData = useMemo(
+    () => filteredData.slice(startIndex, endIndex),
+    [endIndex, filteredData, startIndex],
+  );
+  const paginationItems = useMemo(
+    () => compactPaginationItems(currentPage, totalPages),
+    [currentPage, totalPages],
+  );
 
   const goToNextPage = () => {
     if (currentPage < totalPages) setCurrentPage((p) => p + 1);
@@ -428,14 +526,23 @@ export function NewDataTable({ data, onViewEvidence }: NewDataTableProps) {
             <ChevronLeft className="w-4 h-4" />
           </button>
 
-          {Array.from({ length: totalPages }, (_, i) => i + 1).map((page) => (
-            <button
-              key={page}
-              onClick={() => setCurrentPage(page)}
-              className={`px-2.5 py-1.5 rounded-lg text-sm font-medium ${currentPage === page ? "bg-[#3B82F6] text-white" : "text-[#64748B] hover:bg-[#F8FAFC]"}`}
-            >
-              {page}
-            </button>
+          {paginationItems.map((item) => (
+            typeof item === "number" ? (
+              <button
+                key={item}
+                type="button"
+                aria-label={`Page ${item}`}
+                aria-current={currentPage === item ? "page" : undefined}
+                onClick={() => setCurrentPage(item)}
+                className={`px-2.5 py-1.5 rounded-lg text-sm font-medium ${currentPage === item ? "bg-[#3B82F6] text-white" : "text-[#64748B] hover:bg-[#F8FAFC]"}`}
+              >
+                {item}
+              </button>
+            ) : (
+              <span key={item} aria-hidden="true" className="px-1 text-sm text-slate-400">
+                ...
+              </span>
+            )
           ))}
 
           <button
@@ -450,3 +557,5 @@ export function NewDataTable({ data, onViewEvidence }: NewDataTableProps) {
     </div>
   );
 }
+
+export const NewDataTable = React.memo(NewDataTableInner);

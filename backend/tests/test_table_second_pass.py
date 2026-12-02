@@ -158,6 +158,70 @@ def _case_second_pass_candidates_exclude_clean_and_missing_ocr_note_only() -> No
     assert "missing-ocr-note" not in plan.selected_table_ids
 
 
+def _case_missing_header_only_uses_semantic_repair_lane() -> None:
+    extractor = ContentExtractor()
+    unresolved = _table_family(
+        extractor,
+        "semantic-header-unresolved",
+        review_status="needs_review",
+        reasons=("missing_header", "low_structure_confidence"),
+        structure_confidence=0.72,
+    )
+
+    plan = extractor._select_table_second_pass_plan(
+        unresolved,
+        max_ratio=1.0,
+        render_zoom=2.0,
+    )
+
+    assert plan.candidates == ()
+    assert plan.selected_table_ids == ()
+    assert plan.pages == ()
+    assert plan.semantic_header_outcomes == (
+        {
+            "table_id": "semantic-header-unresolved",
+            "page_number": 1,
+            "selected": True,
+            "status": "rejected",
+            "reason": "insufficient_semantic_header_evidence",
+            "quality_reasons": ["low_structure_confidence", "missing_header"],
+        },
+    )
+
+
+def _case_semantic_only_plan_does_not_call_high_resolution_ocr() -> None:
+    extractor = ContentExtractor()
+    unresolved = _table_family(
+        extractor,
+        "semantic-only-runner",
+        review_status="needs_review",
+        reasons=("missing_header",),
+        structure_confidence=0.72,
+    )
+
+    with patch.dict(
+        os.environ,
+        {"REPORT_TABLE_SECOND_PASS_ENABLED": "true"},
+    ), patch.object(
+        extractor,
+        "_run_paddleocr_vl_page_batch_queue",
+    ) as queue_run:
+        summary = extractor._run_table_second_pass(
+            Path("semantic-only.pdf"),
+            "doc",
+            unresolved,
+        )
+
+    queue_run.assert_not_called()
+    assert summary["status"] == "completed_no_ocr_candidates"
+    assert summary["selected_tables"] == 0
+    assert summary["semantic_header_outcomes"][0]["status"] == "rejected"
+    assert (
+        summary["semantic_header_outcomes"][0]["reason"]
+        == "insufficient_semantic_header_evidence"
+    )
+
+
 def _case_second_pass_budget_uses_ceil_ratio_and_deduplicates_pages() -> None:
     extractor = ContentExtractor()
     segments: list[TextSegment] = []
@@ -193,7 +257,8 @@ def _case_second_pass_prediction_options_scale_and_clamp_pixels_and_tokens() -> 
         extractor,
         "scale-options",
         review_status="needs_review",
-        reasons=("missing_header",),
+        reasons=("missing_header", "low_ocr_confidence"),
+        ocr_confidence=0.45,
     )
 
     with patch.dict(
@@ -337,6 +402,9 @@ def _case_improved_second_pass_replaces_the_complete_family_and_marks_pass_two()
 
     assert stats["accepted_tables"] == 1
     assert stats["accepted_table_ids"] == ["first-table"]
+    assert stats["rejected_tables"] == 0
+    assert stats["table_outcomes"][0]["status"] == "accepted"
+    assert stats["table_outcomes"][0]["reason"] == "quality_improved"
     assert len(first) == len(improved)
     assert all(segment.source_table_id == "first-table" for segment in first)
     assert all(segment.parse_pass == 2 for segment in first)
@@ -454,9 +522,16 @@ def _case_equal_or_degraded_second_pass_never_replaces_first_pass() -> None:
         if case == "equal":
             assert stats["rejected_not_improved"] == 1
             assert stats["rejected_incomplete"] == 0
+            assert stats["table_outcomes"][0]["reason"] == "quality_not_improved"
         else:
             assert stats["rejected_not_improved"] == 0
             assert stats["rejected_incomplete"] == 1
+            assert (
+                stats["table_outcomes"][0]["reason"]
+                == "incomplete_or_degraded_table_family"
+            )
+        assert stats["rejected_tables"] == 1
+        assert stats["table_outcomes"][0]["status"] == "rejected"
         assert [segment.segment_id for segment in first] == original_ids
         assert all(segment.parse_pass == 1 for segment in first)
         assert not any(
@@ -474,7 +549,8 @@ def _case_runner_passes_selective_pages_zoom_options_and_parse_pass_two(
         "runner-table",
         page=3,
         review_status="needs_review",
-        reasons=("missing_header",),
+        reasons=("missing_header", "low_ocr_confidence"),
+        ocr_confidence=0.45,
     )
     returned_markdown = f"<!-- Page 3 | second pass -->\n\n{TABLE_MARKDOWN}"
 
@@ -1756,6 +1832,12 @@ def _case_partial_merge_keeps_successful_pages(tmp_path: Path) -> None:
 class TableSecondPassTests(unittest.TestCase):
     def test_candidates_exclude_clean_and_missing_ocr_note_only(self) -> None:
         _case_second_pass_candidates_exclude_clean_and_missing_ocr_note_only()
+
+    def test_missing_header_only_uses_semantic_repair_lane(self) -> None:
+        _case_missing_header_only_uses_semantic_repair_lane()
+
+    def test_semantic_only_plan_does_not_call_high_resolution_ocr(self) -> None:
+        _case_semantic_only_plan_does_not_call_high_resolution_ocr()
 
     def test_budget_uses_ceil_ratio_and_deduplicates_pages(self) -> None:
         _case_second_pass_budget_uses_ceil_ratio_and_deduplicates_pages()

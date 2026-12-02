@@ -345,6 +345,11 @@ def _report_content_from_artifacts(file_info: dict, artifacts: dict) -> ReportCo
         file_path=str(file_info.get("file_path") or ""),
         segments=segments,
         content_revision=max(1, int(artifacts.get("content_revision", 1) or 1)),
+        extraction_diagnostics=(
+            dict(artifacts.get("extraction_diagnostics") or {})
+            if isinstance(artifacts.get("extraction_diagnostics"), dict)
+            else {}
+        ),
         markdown_content="\n\n".join(
             str(getattr(segment, "content", "") or "") for segment in segments
         ),

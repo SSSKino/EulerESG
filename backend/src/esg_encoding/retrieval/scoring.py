@@ -15,6 +15,7 @@ from loguru import logger
 
 from .hipporag.settings import HippoRAGSettings
 from ..embedding_settings import get_configured_rerank_model_name
+from .metric_classification import _is_quantitative_metric, _normalize_metric_unit
 
 from ..models import (
     ESGMetric, SemanticExpansion, MetricCollection, ReportContent,
@@ -89,13 +90,6 @@ def _soft_metric_aliases(metric: ESGMetric) -> List[str]:
         if needle in text:
             aliases.extend(values)
     return list(dict.fromkeys([alias for alias in aliases if alias]))
-
-
-def _is_quantitative_metric(metric: ESGMetric) -> bool:
-    category = str(getattr(metric, "sasb_category", "") or "").strip().lower()
-    metric_type = str(getattr(metric, "sasb_type", "") or "").strip().lower()
-    unit = str(getattr(metric, "unit", "") or "").strip()
-    return bool(unit) or category == "quantitative" or "quantitative" in metric_type
 
 
 def _metric_complexity_score(metric: ESGMetric) -> int:
@@ -340,14 +334,10 @@ def _qualitative_relevance_adjustment(
     used to prefer verified evidence and penalize evidence that still needs
     review.
     """
-    category = str(getattr(metric, "sasb_category", "") or "").strip().lower()
-    metric_type = str(getattr(metric, "sasb_type", "") or "").strip().lower()
-    unit = str(getattr(metric, "unit", "") or "").strip()
-    is_quantitative = bool(unit) or category == "quantitative" or "quantitative" in metric_type
     lowered = _normalize_text_for_match(content)
     anchor_hits = _count_anchor_hits(lowered, anchors)
     seg_type = str(segment_type or "").lower()
-    if is_quantitative:
+    if _is_quantitative_metric(metric):
         return min(0.10, anchor_hits * 0.02)
 
     adjustment = 0.0

@@ -118,6 +118,7 @@ class TableSecondPassPlan:
     pages: Tuple[int, ...]
     render_zoom: float
     prediction_options: Dict[int, Dict[str, Any]]
+    semantic_header_outcomes: Tuple[Dict[str, Any], ...] = ()
 
 
 def _visual_has_searchable_content(value: Dict[str, Any]) -> bool:
@@ -1085,7 +1086,7 @@ class _SimpleHTMLTableParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.rows: List[List[str]] = []
         self._row: Optional[
-            List[tuple[str, int, int, bool, str, str, str]]
+            List[tuple[str, int, int, bool, str, str, str, str, Optional[int], bool]]
         ] = None
         self._cell: Optional[List[str]] = None
         self._cell_rowspan = 1
@@ -1098,6 +1099,9 @@ class _SimpleHTMLTableParser(HTMLParser):
         self._cell_is_header = False
         self._cell_scope = ""
         self._cell_tag = ""
+        self._cell_role_hint = ""
+        self._cell_header_level: Optional[int] = None
+        self._cell_style_header = False
         self._section = ""
         self._in_caption = False
         self._caption_parts: List[str] = []
@@ -1124,6 +1128,55 @@ class _SimpleHTMLTableParser(HTMLParser):
             self._cell_scope = attrs_map.get("scope", "")
             self._cell_tag = tag
             self._cell_is_header = tag == "th" or self._section == "thead"
+            self._cell_role_hint = str(
+                attrs_map.get("data-cell-role")
+                or attrs_map.get("cell-role")
+                or attrs_map.get("data-role")
+                or attrs_map.get("role")
+                or ""
+            ).strip()
+            raw_header_level = (
+                attrs_map.get("data-header-level")
+                or attrs_map.get("header-level")
+                or attrs_map.get("data-level")
+            )
+            try:
+                self._cell_header_level = (
+                    int(str(raw_header_level).strip())
+                    if raw_header_level is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                self._cell_header_level = None
+            css_class = attrs_map.get("class", "")
+            style = attrs_map.get("style", "")
+            background_style = re.search(
+                r"(?:background|background-color)\s*:\s*([^;]+)",
+                style,
+                flags=re.IGNORECASE,
+            )
+            background_value = str(
+                attrs_map.get("bgcolor")
+                or (background_style.group(1) if background_style else "")
+                or ""
+            ).strip().casefold()
+            self._cell_style_header = bool(
+                re.search(r"(?:^|[-_\s])(?:column[-_\s]?)?header(?:$|[-_\s])", css_class)
+                or re.search(r"font-weight\s*:\s*(?:bold|[6-9]00)\b", style)
+                or (
+                    background_value
+                    and background_value
+                    not in {
+                        "none",
+                        "transparent",
+                        "white",
+                        "#fff",
+                        "#ffffff",
+                        "rgb(255,255,255)",
+                        "rgb(255, 255, 255)",
+                    }
+                )
+            )
         elif tag == "br" and self._in_cell and self._cell is not None:
             self._cell.append(" ")
 
@@ -1147,6 +1200,9 @@ class _SimpleHTMLTableParser(HTMLParser):
                         self._section,
                         self._cell_scope,
                         self._cell_tag,
+                        self._cell_role_hint,
+                        self._cell_header_level,
+                        self._cell_style_header,
                     )
                 )
             self._cell = None
@@ -1155,6 +1211,9 @@ class _SimpleHTMLTableParser(HTMLParser):
             self._in_cell = False
             self._cell_scope = ""
             self._cell_tag = ""
+            self._cell_role_hint = ""
+            self._cell_header_level = None
+            self._cell_style_header = False
         elif tag == "tr":
             if self._row is not None:
                 cells_start = len(self.cells)
@@ -1162,9 +1221,9 @@ class _SimpleHTMLTableParser(HTMLParser):
                 if any(str(cell).strip() for cell in expanded_row):
                     self.rows.append(expanded_row)
                     sections = {
-                        section
-                        for *_prefix, section, _scope, _tag in self._row
-                        if section
+                        str(cell[4] or "")
+                        for cell in self._row
+                        if str(cell[4] or "")
                     }
                     self.row_metadata.append(
                         {
@@ -1203,7 +1262,9 @@ class _SimpleHTMLTableParser(HTMLParser):
 
     def _expand_row(
         self,
-        cells: Sequence[tuple[str, int, int, bool, str, str, str]],
+        cells: Sequence[
+            tuple[str, int, int, bool, str, str, str, str, Optional[int], bool]
+        ],
     ) -> List[str]:
         occupied = {
             column: text
@@ -1216,7 +1277,18 @@ class _SimpleHTMLTableParser(HTMLParser):
         }
 
         column = 0
-        for text, rowspan, colspan, is_header, section, scope, tag in cells:
+        for (
+            text,
+            rowspan,
+            colspan,
+            is_header,
+            section,
+            scope,
+            tag,
+            role_hint,
+            header_level,
+            style_header,
+        ) in cells:
             while any((column + offset) in occupied for offset in range(colspan)):
                 column += 1
 
@@ -1230,6 +1302,9 @@ class _SimpleHTMLTableParser(HTMLParser):
                 "section": section,
                 "scope": scope,
                 "tag": tag,
+                "cell_role": role_hint,
+                "header_level": header_level,
+                "style_header": style_header,
             })
             for offset in range(colspan):
                 target_column = column + offset
@@ -1378,6 +1453,10 @@ class ContentExtractor:
                 file_path=str(source_path),
                 segments=segments,
                 markdown_content=markdown,
+                extraction_diagnostics={
+                    "schema_version": 1,
+                    "table_second_pass": dict(second_pass_summary),
+                },
                 created_at=datetime.now(),
             )
             segment_seconds = max(
@@ -3270,9 +3349,8 @@ class ContentExtractor:
             if self._looks_like_markdown_table(block):
                 table_index += 1
                 table_id = f"{document_id}_table_{table_index:04d}"
-                _table_rows, _table_cells, table_quality = self._parse_table_details(
-                    block
-                )
+                parsed_table = self._parse_table_details(block)
+                _table_rows, _table_cells, table_quality = parsed_table
                 table_header_model = dict(
                     table_quality.get("header_model") or {}
                 )
@@ -3305,12 +3383,25 @@ class ContentExtractor:
                             "header_confirmed": bool(
                                 table_header_model.get("confirmed")
                             ),
+                            "header_inferred": bool(
+                                table_header_model.get("inferred")
+                            ),
+                            "header_inference_confidence": (
+                                table_header_model.get("inference_confidence")
+                            ),
+                            "header_inference_signals": list(
+                                table_header_model.get("inference_signals")
+                                or []
+                            ),
                             "header_row_indices": list(
                                 table_header_model.get("header_row_indices")
                                 or []
                             ),
                             "header_paths": list(
                                 table_header_model.get("header_paths") or []
+                            ),
+                            "header_cells": list(
+                                table_header_model.get("header_cells") or []
                             ),
                             "structure_confidence": table_quality.get(
                                 "structure_confidence"
@@ -3339,6 +3430,7 @@ class ContentExtractor:
                     table_title=current_heading,
                     table_title_source="section_heading",
                     section_path=section_path,
+                    parsed_details=parsed_table,
                 )
                 if table_segments:
                     segments.extend(table_segments)
@@ -3559,6 +3651,410 @@ class ContentExtractor:
             append_year(match.group(1))
         return years
 
+    @staticmethod
+    def _normalise_table_header_label(text: object) -> str:
+        value = re.sub(r"[^a-z0-9%]+", " ", unescape(str(text or "")).casefold())
+        return re.sub(r"\s+", " ", value).strip()
+
+    def _table_header_row_profile(
+        self,
+        row: Sequence[Any],
+        physical_cells: Sequence[Dict[str, Any]],
+        *,
+        width: int,
+    ) -> Dict[str, Any]:
+        """Return conservative evidence used to distinguish headers from data rows."""
+        header_labels = {
+            "metric",
+            "performance metric",
+            "indicator",
+            "indicator name",
+            "line item",
+            "description",
+            "category",
+            "subcategory",
+            "topic",
+            "material topic",
+            "name",
+            "label",
+            "goal",
+            "target",
+            "method",
+            "methodology",
+            "policy",
+            "policies",
+            "status",
+            "our status",
+            "impact area",
+            "impact areas",
+            "value chain impact area",
+            "value chain impact areas",
+            "scope",
+            "facility",
+            "facilities",
+            "location",
+            "region",
+            "geography",
+            "group",
+            "type",
+            "unit",
+            "units",
+            "uom",
+            "unit of measure",
+            "measurement unit",
+            "year",
+            "fiscal year",
+            "calendar year",
+            "reporting year",
+            "reporting period",
+            "period",
+            "value",
+            "values",
+            "amount",
+            "result",
+            "results",
+            "number",
+            "count",
+            "percentage",
+            "percent",
+            "rate",
+            "ratio",
+            "total",
+            "notes",
+            "note",
+            "resources",
+            "additional resources",
+            "additional resources and reporting",
+            "sdg",
+            "sdgs",
+            "sasb code",
+            "gri code",
+            "code",
+            "reference",
+            "reference indices",
+        }
+        role_aliases = {
+            "columnheader",
+            "column header",
+            "col header",
+            "header",
+            "heading",
+        }
+        values = [
+            re.sub(r"\s+", " ", unescape(str(value or ""))).strip()
+            for value in row
+        ]
+        nonempty_values = [value for value in values if value]
+        nonempty_cells = [
+            cell
+            for cell in physical_cells
+            if str(cell.get("text") or "").strip()
+        ]
+
+        label_count = 0
+        year_count = 0
+        unit_count = 0
+        measurement_count = 0
+        for value in nonempty_values:
+            semantic_value = re.sub(
+                r"\s*\$\s*\^\{+[^{}]+\}+\s*\$\s*$",
+                "",
+                value,
+            ).strip()
+            semantic_value = re.sub(
+                r"(?<=\w)\s*[*\u2020\u2021]+\s*$",
+                "",
+                semantic_value,
+            ).strip()
+            normalized = self._normalise_table_header_label(semantic_value)
+            is_label = (
+                normalized in header_labels
+                or any(
+                    normalized.endswith(suffix)
+                    for suffix in (
+                        " category",
+                        " categories",
+                        " indicator",
+                        " indicators",
+                        " metric",
+                        " metrics",
+                    )
+                )
+                or bool(
+                    re.fullmatch(
+                        r"scope\s+[123](?:\s+emissions?)?",
+                        normalized,
+                    )
+                )
+            )
+            years = self._extract_table_years(semantic_value)
+            unit_specs = self._extract_table_unit_specs(semantic_value)
+            if is_label:
+                label_count += 1
+            if years:
+                year_count += 1
+            if unit_specs:
+                unit_count += 1
+            if (
+                self._table_cell_is_measurement_value(semantic_value)
+                and not is_label
+                and not years
+                and not unit_specs
+            ):
+                measurement_count += 1
+
+        role_hint_count = 0
+        level_hint_count = 0
+        style_hint_count = 0
+        span_count = 0
+        full_width_span = False
+        for cell in nonempty_cells:
+            role = self._normalise_table_header_label(cell.get("cell_role"))
+            if role in role_aliases:
+                role_hint_count += 1
+            try:
+                level = int(cell.get("header_level"))
+            except (TypeError, ValueError):
+                level = 0
+            if 1 <= level <= 3:
+                level_hint_count += 1
+            if bool(cell.get("style_header")):
+                style_hint_count += 1
+            try:
+                rowspan = int(cell.get("rowspan") or 1)
+                colspan = int(cell.get("colspan") or 1)
+                col_index = int(cell.get("col_index") or 0)
+            except (TypeError, ValueError):
+                rowspan, colspan, col_index = 1, 1, 0
+            if rowspan > 1 or colspan > 1:
+                span_count += 1
+            if col_index == 0 and width > 1 and colspan >= width:
+                full_width_span = True
+
+        physical_count = len(nonempty_cells)
+        machine_header = bool(
+            physical_count
+            and (
+                role_hint_count == physical_count
+                or level_hint_count == physical_count
+            )
+        )
+        style_header = bool(
+            physical_count >= 2 and style_hint_count == physical_count
+        )
+        header_evidence = bool(
+            machine_header
+            or label_count
+            or year_count
+            or unit_count
+            or span_count
+            or style_header
+        )
+        return {
+            "nonempty_count": len(nonempty_values),
+            "coverage": (
+                len(nonempty_values) / max(1, width)
+            ),
+            "label_count": label_count,
+            "year_count": year_count,
+            "unit_count": unit_count,
+            "measurement_count": measurement_count,
+            "average_text_length": (
+                sum(len(value) for value in nonempty_values)
+                / max(1, len(nonempty_values))
+            ),
+            "max_text_length": max((len(value) for value in nonempty_values), default=0),
+            "long_text_count": sum(len(value) >= 48 for value in nonempty_values),
+            "span_count": span_count,
+            "full_width_span": full_width_span,
+            "machine_header": machine_header,
+            "style_header": style_header,
+            "header_evidence": header_evidence,
+        }
+
+    def _infer_semantic_table_header_rows(
+        self,
+        rows: Sequence[Sequence[Any]],
+        cells_by_row: Dict[int, List[Dict[str, Any]]],
+        *,
+        width: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Infer at most three leading header rows, but only from independent signals.
+
+        Paddle table HTML sometimes contains only ``td`` elements.  Treating its
+        first row as a header unconditionally corrupts row-oriented data, so the
+        semantic fallback requires either explicit machine role hints or a
+        numeric/narrative type transition plus strong header vocabulary,
+        year, unit, span, or style evidence. Ambiguous tables deliberately
+        remain headerless.
+        """
+        if len(rows) < 2 or width < 2:
+            return None
+        physical_cells = [
+            cell for row_cells in cells_by_row.values() for cell in row_cells
+        ]
+        # A partially marked-up TH table is ambiguous: the explicit HTML
+        # contract should be repaired upstream rather than overridden here.
+        if any(
+            bool(cell.get("is_header"))
+            or str(cell.get("tag") or "").strip().casefold() == "th"
+            for cell in physical_cells
+        ):
+            return None
+
+        # At most three header rows, two intervening section rows and the
+        # first data row can influence the decision. Keep the full-table TH
+        # check above, but avoid unit/year regexes on every later data cell.
+        probe_rows = rows[:6]
+        profiles = [
+            self._table_header_row_profile(
+                row,
+                cells_by_row.get(index, []),
+                width=width,
+            )
+            for index, row in enumerate(probe_rows)
+        ]
+        machine_rows: List[int] = []
+        for index in range(min(3, len(rows) - 1)):
+            if not profiles[index]["machine_header"]:
+                break
+            machine_rows.append(index)
+        if machine_rows:
+            return {
+                "rows": machine_rows,
+                "source": "structured_cell_role",
+                "confidence": 0.99,
+                "signals": ["explicit_cell_role", "leading_header_rows"],
+            }
+
+        candidates: List[Dict[str, Any]] = []
+        max_header_rows = min(3, len(rows) - 1)
+        for header_count in range(1, max_header_rows + 1):
+            prefix = profiles[:header_count]
+            probe_index = header_count
+            skipped_section_rows = 0
+            while (
+                probe_index < len(profiles)
+                and profiles[probe_index]["full_width_span"]
+                and skipped_section_rows < 2
+            ):
+                skipped_section_rows += 1
+                probe_index += 1
+            if probe_index >= len(profiles):
+                continue
+            first_data = profiles[probe_index]
+            if any(profile["measurement_count"] for profile in prefix):
+                continue
+            if any(profile["long_text_count"] for profile in prefix):
+                # A leading row that already contains a long narrative cell is
+                # evidence-bearing data (often a section note), not a safe
+                # column-header level. Never remove it from the data-row set.
+                continue
+            if any(not profile["header_evidence"] for profile in prefix):
+                continue
+            # A full-width row after a plausible header is normally a section
+            # label, not another level of the column header tree.
+            if any(profile["full_width_span"] for profile in prefix[1:]):
+                continue
+            label_count = sum(profile["label_count"] for profile in prefix)
+            year_count = sum(profile["year_count"] for profile in prefix)
+            unit_count = sum(profile["unit_count"] for profile in prefix)
+            span_count = sum(profile["span_count"] for profile in prefix)
+            style_rows = sum(bool(profile["style_header"]) for profile in prefix)
+            coverage = max(profile["coverage"] for profile in prefix)
+            if coverage < 0.5:
+                continue
+            if (
+                any(profile["coverage"] < 0.75 for profile in prefix)
+                and year_count < 2
+            ):
+                # Sparse, partially spanning prefixes can be section/group
+                # labels rather than a column-header tree.  Repeated year labels
+                # are the only sufficiently strong exception here.
+                continue
+
+            numeric_transition = first_data["measurement_count"] >= 1
+            first_header_profile = prefix[0]
+            narrative_transition = bool(
+                label_count >= 2
+                and first_header_profile["coverage"] >= 0.75
+                and first_header_profile["max_text_length"] <= 48
+                and (
+                    skipped_section_rows > 0
+                    or first_data["long_text_count"] >= 1
+                    or first_data["average_text_length"]
+                    >= max(
+                        18.0,
+                        first_header_profile["average_text_length"] * 1.6,
+                    )
+                )
+            )
+            if not numeric_transition and not narrative_transition:
+                continue
+
+            strong_identity = bool(
+                label_count >= 2
+                or year_count >= 2
+                or (
+                    year_count >= 1
+                    and (label_count >= 1 or unit_count >= 1 or span_count >= 1)
+                )
+                or (unit_count >= 1 and label_count >= 1)
+                or (
+                    style_rows
+                    and (label_count >= 1 or year_count >= 1 or unit_count >= 1)
+                )
+            )
+            if not strong_identity:
+                continue
+
+            signals = [
+                "data_type_transition"
+                if numeric_transition
+                else "narrative_length_transition"
+            ]
+            if skipped_section_rows:
+                signals.append("intervening_section_row")
+            score = 3.0
+            if label_count:
+                signals.append("header_labels")
+                score += 3.0 if label_count >= 2 else 1.5
+            if year_count:
+                signals.append("reporting_years")
+                score += 3.0 if year_count >= 2 else 2.0
+            if unit_count:
+                signals.append("measurement_units")
+                score += 1.5
+            if span_count:
+                signals.append("spanning_header_hierarchy")
+                score += 1.5
+            if style_rows:
+                signals.append("header_style")
+                score += 1.0
+            if header_count > 1:
+                signals.append("multi_level_header")
+                score += 0.5
+            confidence = min(0.97, 0.82 + score * 0.015)
+            candidates.append(
+                {
+                    "rows": list(range(header_count)),
+                    "source": "semantic_inference",
+                    "confidence": round(confidence, 4),
+                    "signals": list(dict.fromkeys(signals)),
+                    "score": score,
+                }
+            )
+
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda item: (float(item["score"]), len(item["rows"])),
+            reverse=True,
+        )
+        best = dict(candidates[0])
+        best.pop("score", None)
+        return best
+
     def _build_table_header_model(
         self,
         rows: Sequence[Sequence[Any]],
@@ -3586,6 +4082,8 @@ class ContentExtractor:
         header_rows: List[int] = []
         source = "none"
         confirmed = False
+        inference_confidence: Optional[float] = None
+        inference_signals: List[str] = []
         if rows and is_html:
             thead_rows = [
                 index
@@ -3615,6 +4113,23 @@ class ContentExtractor:
                 if header_rows:
                     source = "html_th"
                     confirmed = True
+            if not header_rows:
+                inferred = self._infer_semantic_table_header_rows(
+                    rows,
+                    cells_by_row,
+                    width=width,
+                )
+                if inferred is not None:
+                    header_rows = [int(index) for index in inferred.get("rows") or []]
+                    source = str(inferred.get("source") or "semantic_inference")
+                    inference_confidence = float(
+                        inferred.get("confidence") or 0.0
+                    )
+                    inference_signals = [
+                        str(value)
+                        for value in (inferred.get("signals") or [])
+                        if str(value).strip()
+                    ]
         elif rows and self._markdown_table_has_header_separator(table_text):
             header_rows = [0]
             source = "markdown_separator"
@@ -3639,6 +4154,30 @@ class ContentExtractor:
             " > ".join(path) if path else f"Column {index + 1}"
             for index, path in enumerate(header_paths)
         ]
+        header_level_by_row = {
+            row_index: level
+            for level, row_index in enumerate(header_rows, start=1)
+        }
+        header_cells: List[Dict[str, Any]] = []
+        for cell in physical_cells:
+            try:
+                row_index = int(cell.get("row_index"))
+                col_index = int(cell.get("col_index"))
+            except (TypeError, ValueError):
+                continue
+            if row_index not in header_set:
+                continue
+            header_cells.append(
+                {
+                    "row_index": row_index,
+                    "col_index": col_index,
+                    "text": str(cell.get("text") or "").strip(),
+                    "cell_role": "column_header",
+                    "header_level": header_level_by_row[row_index],
+                    "rowspan": int(cell.get("rowspan") or 1),
+                    "colspan": int(cell.get("colspan") or 1),
+                }
+            )
         return {
             "source": source,
             "confirmed": confirmed,
@@ -3647,7 +4186,10 @@ class ContentExtractor:
             "data_row_indices": data_rows,
             "header_paths": header_paths,
             "headers": headers,
+            "header_cells": header_cells,
             "synthetic_headers": synthetic,
+            "inference_confidence": inference_confidence,
+            "inference_signals": inference_signals,
         }
 
     @staticmethod
@@ -4265,8 +4807,16 @@ class ContentExtractor:
         table_title: str = "",
         table_title_source: str = "",
         section_path: Optional[Sequence[str]] = None,
+        parsed_details: Optional[
+            Tuple[List[List[str]], List[Dict[str, Any]], Dict[str, Any]]
+        ] = None,
     ) -> List[TextSegment]:
-        rows, physical_cells, quality = self._parse_table_details(table_md)
+        # The parent table and its cells share one parse within this call.
+        # Nothing is cached across documents or OCR revisions.
+        rows, physical_cells, quality = (
+            parsed_details if parsed_details is not None
+            else self._parse_table_details(table_md)
+        )
         if not rows:
             return []
 
@@ -4289,6 +4839,11 @@ class ContentExtractor:
             headers.extend(f"Column {index + 1}" for index in range(len(headers), width))
         if len(header_paths) < width:
             header_paths.extend([] for _ in range(width - len(header_paths)))
+        header_row_indices = set(header_model.get("header_row_indices") or [])
+        header_leaves = [
+            self._normalized_table_header_leaf(header_paths[index], headers[index])
+            for index in range(width)
+        ]
         physical_by_coord: Dict[Tuple[int, int], Dict[str, Any]] = {}
         physical_by_row: Dict[int, List[Dict[str, Any]]] = {}
         for cell in physical_cells:
@@ -4324,6 +4879,17 @@ class ContentExtractor:
             "indicator",
             "line item",
             "description",
+            "goal",
+            "target",
+            "method",
+            "methodology",
+            "policy",
+            "policies",
+            "note",
+            "notes",
+            "resources",
+            "additional resources",
+            "additional resources and reporting",
             "category",
             "topic",
             "name",
@@ -4337,18 +4903,12 @@ class ContentExtractor:
         unit_columns = {
             index
             for index in range(width)
-            if self._normalized_table_header_leaf(
-                header_paths[index], headers[index]
-            )
-            in unit_header_aliases
+            if header_leaves[index] in unit_header_aliases
         }
         year_columns = {
             index
             for index in range(width)
-            if self._normalized_table_header_leaf(
-                header_paths[index], headers[index]
-            )
-            in year_header_aliases
+            if header_leaves[index] in year_header_aliases
         }
 
         column_unit_specs: Dict[int, List[Dict[str, Any]]] = {}
@@ -4467,7 +5027,15 @@ class ContentExtractor:
             "table_semantics_version": 2,
             "header_source": header_model.get("source"),
             "header_confirmed": bool(header_model.get("confirmed")),
+            "header_inferred": bool(header_model.get("inferred")),
+            "header_inference_confidence": header_model.get(
+                "inference_confidence"
+            ),
+            "header_inference_signals": list(
+                header_model.get("inference_signals") or []
+            ),
             "header_row_indices": list(header_model.get("header_row_indices") or []),
+            "header_cells": list(header_model.get("header_cells") or []),
         }
 
         for r_idx in data_row_indices:
@@ -4507,7 +5075,7 @@ class ContentExtractor:
                     str(cell.get("scope") or "").lower() in {"row", "rowgroup"}
                     or (
                         bool(cell.get("is_header"))
-                        and r_idx not in set(header_model.get("header_row_indices") or [])
+                        and r_idx not in header_row_indices
                     )
                 )
             ]
@@ -4560,16 +5128,12 @@ class ContentExtractor:
                 col_header = headers[c_idx] if c_idx < len(headers) else f"col_{c_idx + 1}"
                 physical = physical_by_coord.get((r_idx, c_idx), {})
                 header_path = list(header_paths[c_idx]) if c_idx < len(header_paths) else []
-                header_leaf = self._normalized_table_header_leaf(
-                    header_path,
-                    col_header,
-                )
+                header_leaf = header_leaves[c_idx]
                 explicit_row_label_cell = (
                     str(physical.get("scope") or "").lower() in {"row", "rowgroup"}
                     or (
                         bool(physical.get("is_header"))
-                        and r_idx
-                        not in set(header_model.get("header_row_indices") or [])
+                        and r_idx not in header_row_indices
                     )
                     or (
                         bool(row_header)
@@ -5430,7 +5994,8 @@ class ContentExtractor:
                     else None
                 )
                 reasons = list(raw_quality["reasons"])
-                quality_notes: List[str] = []
+                # Confident OCR does not confirm an inferred header model.
+                quality_notes: List[str] = list(raw_quality.get("notes") or [])
                 if raw_ocr_confidence is None:
                     quality_notes.append("missing_ocr_confidence")
                 if structure_confidence < structure_threshold:
@@ -5590,6 +6155,12 @@ class ContentExtractor:
                     merged_reasons = list(
                         dict.fromkeys([*reasons, *existing_reasons])
                     )
+                    merged_notes = list(
+                        dict.fromkeys([
+                            *quality_notes,
+                            *(data.get("quality_notes") or []),
+                        ])
+                    )
                     previous_review_status = str(
                         related_segment.review_status
                         or data.get("review_status")
@@ -5600,7 +6171,7 @@ class ContentExtractor:
                         if merged_reasons
                         or conflicts
                         or previous_review_status == "needs_review"
-                        else review_status
+                        else ("unverified" if merged_notes else review_status)
                     )
                     related_segment.review_status = merged_review_status
                     try:
@@ -5636,14 +6207,7 @@ class ContentExtractor:
                             "parse_pass": record_parse_pass,
                             "review_status": merged_review_status,
                             "quality_reasons": merged_reasons,
-                            "quality_notes": list(
-                                dict.fromkeys(
-                                    [
-                                        *quality_notes,
-                                        *(data.get("quality_notes") or []),
-                                    ]
-                                )
-                            ),
+                            "quality_notes": merged_notes,
                             "conflicts": conflicts,
                             "structured_html_sha256": structured_html_sha256,
                         }
@@ -6779,16 +7343,53 @@ class ContentExtractor:
         requested_zoom = max(1.0, min(4.0, requested_zoom))
 
         candidates: List[TableSecondPassCandidate] = []
+        semantic_header_outcomes: List[Dict[str, Any]] = []
         for table in tables:
             table_id = str(table.source_table_id)
             details = self._table_family_quality_details(families.get(table_id, [table]))
             actionable = tuple(details["actionable_reasons"])
             conflicts = int(details["conflict_count"])
+            data = dict(table.structured_data or {})
+            if bool(data.get("header_inferred")):
+                semantic_header_outcomes.append(
+                    {
+                        "table_id": table_id,
+                        "page_number": max(1, int(table.page_number or 1)),
+                        "selected": True,
+                        "status": "accepted",
+                        "reason": "semantic_header_inferred",
+                        "header_source": data.get("header_source"),
+                        "confidence": data.get("header_inference_confidence"),
+                        "signals": list(data.get("header_inference_signals") or []),
+                    }
+                )
             # An absent optional OCR score is a note, not a defect.  It must not
             # consume the repair budget by itself.
             if not actionable and conflicts <= 0:
                 continue
-            data = dict(table.structured_data or {})
+            # Header reconstruction is a semantic task.  Re-rendering the same
+            # pixels at a higher resolution does not add header roles to Paddle's
+            # all-<td> HTML, so an otherwise sound table with only an unresolved
+            # header is kept out of the generic OCR retry queue.  It has already
+            # passed through _infer_semantic_table_header_rows; retaining it for
+            # review is safer than spending the OCR budget on an identical result.
+            semantic_only_reasons = {"missing_header", "low_structure_confidence"}
+            if (
+                "missing_header" in actionable
+                and set(actionable).issubset(semantic_only_reasons)
+                and conflicts <= 0
+            ):
+                semantic_header_outcomes.append(
+                    {
+                        "table_id": table_id,
+                        "page_number": max(1, int(table.page_number or 1)),
+                        "selected": True,
+                        "status": "rejected",
+                        "reason": "insufficient_semantic_header_evidence",
+                        "quality_reasons": list(actionable),
+                    }
+                )
+                continue
             bbox_value = _normalized_bbox(data.get("bbox"))
             bbox = tuple(bbox_value) if bbox_value is not None else None
             reading_order: Optional[int]
@@ -6878,6 +7479,7 @@ class ContentExtractor:
             pages=pages,
             render_zoom=requested_zoom,
             prediction_options=prediction_options,
+            semantic_header_outcomes=tuple(semantic_header_outcomes),
         )
 
     @staticmethod
@@ -7449,6 +8051,16 @@ class ContentExtractor:
         replacements: Dict[str, List[TextSegment]] = {}
         rejected_not_improved = 0
         rejected_incomplete = 0
+        table_outcomes: Dict[str, Dict[str, Any]] = {
+            table_id: {
+                "table_id": table_id,
+                "page_number": candidate.page_number,
+                "status": "rejected",
+                "reason": "no_unique_compatible_match",
+                "trigger_reasons": list(candidate.reasons),
+            }
+            for table_id, candidate in candidate_map.items()
+        }
         for score, _text_score, _bbox_score, table_id, second_table in sorted(
             match_candidates,
             key=lambda item: item[0],
@@ -7461,15 +8073,30 @@ class ContentExtractor:
             first_family = first_families.get(table_id, [])
             second_family = second_families.get(second_id, [])
             if not first_family or not second_family:
+                table_outcomes[table_id]["reason"] = "incomplete_table_family"
                 continue
             matched_first.add(table_id)
             if not self._second_pass_family_is_complete(first_family, second_family):
                 rejected_incomplete += 1
+                table_outcomes[table_id].update(
+                    {
+                        "reason": "incomplete_or_degraded_table_family",
+                        "matched_second_pass_table_id": second_id,
+                        "match_score": round(float(score), 4),
+                    }
+                )
                 continue
             first_key = self._table_family_quality_key(first_family)
             second_key = self._table_family_quality_key(second_family)
             if second_key <= first_key:
                 rejected_not_improved += 1
+                table_outcomes[table_id].update(
+                    {
+                        "reason": "quality_not_improved",
+                        "matched_second_pass_table_id": second_id,
+                        "match_score": round(float(score), 4),
+                    }
+                )
                 continue
             first_quality = self._table_family_quality_details(first_family)
             second_quality = self._table_family_quality_details(second_family)
@@ -7495,10 +8122,25 @@ class ContentExtractor:
             )
             if not replacement:
                 rejected_incomplete += 1
+                table_outcomes[table_id].update(
+                    {
+                        "reason": "replacement_family_validation_failed",
+                        "matched_second_pass_table_id": second_id,
+                        "match_score": round(float(score), 4),
+                    }
+                )
                 continue
             used_first.add(table_id)
             used_second.add(second_id)
             replacements[table_id] = replacement
+            table_outcomes[table_id].update(
+                {
+                    "status": "accepted",
+                    "reason": "quality_improved",
+                    "matched_second_pass_table_id": second_id,
+                    "match_score": round(float(score), 4),
+                }
+            )
 
         if replacements:
             rebuilt: List[TextSegment] = []
@@ -7514,11 +8156,24 @@ class ContentExtractor:
                     inserted.add(table_id)
             segments[:] = rebuilt
 
+        ordered_outcomes = [
+            table_outcomes[table_id]
+            for table_id in plan.selected_table_ids
+            if table_id in table_outcomes
+        ]
+        rejected_table_ids = [
+            outcome["table_id"]
+            for outcome in ordered_outcomes
+            if outcome.get("status") == "rejected"
+        ]
         return {
             "selected_tables": len(plan.selected_table_ids),
             "selected_pages": list(plan.pages),
             "accepted_tables": len(replacements),
             "accepted_table_ids": sorted(replacements),
+            "rejected_tables": len(rejected_table_ids),
+            "rejected_table_ids": rejected_table_ids,
+            "table_outcomes": ordered_outcomes,
             "no_match_tables": max(0, len(plan.selected_table_ids) - len(matched_first)),
             "rejected_not_improved": rejected_not_improved,
             "rejected_incomplete": rejected_incomplete,
@@ -7534,23 +8189,98 @@ class ContentExtractor:
         release_after_document: bool = True,
     ) -> Dict[str, Any]:
         """Best-effort high-resolution repair for a bounded table subset."""
-        if not _env_bool("REPORT_TABLE_SECOND_PASS_ENABLED", False):
-            return {"enabled": False, "accepted_tables": 0}
         plan = self._select_table_second_pass_plan(
             segments,
             page_analysis=page_analysis,
         )
+        if not _env_bool("REPORT_TABLE_SECOND_PASS_ENABLED", False):
+            return {
+                "enabled": False,
+                "status": "disabled",
+                "reason": "configuration_disabled",
+                "total_tables": plan.total_tables,
+                "candidate_tables": len(plan.candidates),
+                "candidate_details": [
+                    {
+                        "table_id": candidate.source_table_id,
+                        "page_number": candidate.page_number,
+                        "quality_reasons": list(candidate.reasons),
+                        "conflict_count": candidate.conflict_count,
+                        "selection_status": "not_run_disabled",
+                        "selection_reason": "second_pass_disabled",
+                    }
+                    for candidate in plan.candidates
+                ],
+                "budget_tables": plan.budget_tables,
+                "selected_tables": 0,
+                "selected_table_ids": [],
+                "selected_pages": [],
+                "render_zoom": plan.render_zoom,
+                "accepted_tables": 0,
+                "accepted_table_ids": [],
+                "rejected_tables": 0,
+                "rejected_table_ids": [],
+                "table_outcomes": [],
+                "successful_pages": [],
+                "failed_pages": [],
+                "prediction_options": {},
+                "semantic_header_outcomes": [
+                    dict(outcome) for outcome in plan.semantic_header_outcomes
+                ],
+            }
+        selected_table_ids = set(plan.selected_table_ids)
+        candidate_details = [
+            {
+                "table_id": candidate.source_table_id,
+                "page_number": candidate.page_number,
+                "quality_reasons": list(candidate.reasons),
+                "conflict_count": candidate.conflict_count,
+                "selection_status": (
+                    "selected" if candidate.source_table_id in selected_table_ids
+                    else "not_selected_budget_limit"
+                ),
+                "selection_reason": (
+                    "ranked_within_repair_budget"
+                    if candidate.source_table_id in selected_table_ids
+                    else "repair_budget_limit"
+                ),
+            }
+            for candidate in plan.candidates
+        ]
         summary: Dict[str, Any] = {
             "enabled": True,
+            "status": "planned",
+            "reason": "second_pass_planned",
             "total_tables": plan.total_tables,
             "candidate_tables": len(plan.candidates),
+            "candidate_details": candidate_details,
             "budget_tables": plan.budget_tables,
             "selected_tables": len(plan.selected_table_ids),
+            "selected_table_ids": list(plan.selected_table_ids),
             "selected_pages": list(plan.pages),
             "render_zoom": plan.render_zoom,
             "accepted_tables": 0,
+            "accepted_table_ids": [],
+            "rejected_tables": 0,
+            "rejected_table_ids": [],
+            "table_outcomes": [],
+            "successful_pages": [],
+            "failed_pages": [],
+            "prediction_options": {},
+            "semantic_header_outcomes": [
+                dict(outcome) for outcome in plan.semantic_header_outcomes
+            ],
         }
         if not plan.selected_table_ids or not plan.pages:
+            summary["status"] = "completed_no_ocr_candidates"
+            if plan.candidates and plan.budget_tables <= 0:
+                summary["reason"] = "repair_budget_zero"
+            elif plan.semantic_header_outcomes and not plan.candidates:
+                summary["reason"] = "semantic_header_lane_only"
+            elif not plan.candidates:
+                summary["reason"] = "no_actionable_tables"
+            else:
+                summary["reason"] = "no_selected_pages"
             return summary
 
         self._emit_progress(
@@ -7578,6 +8308,57 @@ class ContentExtractor:
             )
             if deferred_job_id:
                 summary["_paddle_lifecycle_job_id"] = deferred_job_id
+
+            # Normalize the page-level result before parsing second-pass
+            # tables.  ``processed_pages`` was added after the first repair
+            # implementation, so a missing value falls back to selected minus
+            # failed pages.  Pages absent from both sets are conservatively
+            # considered failed and therefore cannot feed the replacement
+            # matcher.
+            planned_page_set = {
+                int(page) for page in plan.pages if str(page).strip().isdigit()
+            }
+
+            def _safe_page(raw_page: object) -> Optional[int]:
+                try:
+                    page = int(raw_page)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                return page if page > 0 else None
+
+            def _result_page_set(raw_pages: object) -> Optional[set[int]]:
+                if raw_pages is None:
+                    return None
+                values = raw_pages if isinstance(raw_pages, (list, tuple, set)) else [raw_pages]
+                return {
+                    page
+                    for value in values
+                    if (page := _safe_page(value)) is not None
+                    and page in planned_page_set
+                }
+
+            processed_page_set = _result_page_set(result.get("processed_pages"))
+            failed_page_set = _result_page_set(result.get("failed_pages")) or set()
+            successful_page_set = (
+                planned_page_set - failed_page_set
+                if processed_page_set is None
+                else processed_page_set - failed_page_set
+            )
+            failed_page_set.update(
+                planned_page_set - successful_page_set - failed_page_set
+            )
+            successful_page_set.difference_update(failed_page_set)
+            summary["successful_pages"] = sorted(successful_page_set)
+            summary["failed_pages"] = sorted(failed_page_set)
+
+            def _segment_page(segment: object) -> Optional[int]:
+                return _safe_page(getattr(segment, "page_number", None))
+
+            def _record_page(record: object) -> Optional[int]:
+                if not isinstance(record, dict):
+                    return None
+                return _safe_page(record.get("page_number"))
+
             second_markdown = str(result.get("markdown") or "").strip()
             if not second_markdown:
                 raise ContentExtractionError(
@@ -7588,7 +8369,19 @@ class ContentExtractor:
                 second_markdown,
                 f"{document_id}_sp2",
             )
+            # Only successful pages are admissible to the matcher.  Unknown
+            # page metadata is fail-closed rather than guessed from ordering.
+            second_segments = [
+                segment
+                for segment in second_segments
+                if _segment_page(segment) in successful_page_set
+            ]
             second_records = list(result.get("table_records") or [])
+            second_records = [
+                record
+                for record in second_records
+                if _record_page(record) in successful_page_set
+            ]
             if second_records:
                 self._prefer_structured_table_records(
                     second_segments,
@@ -7610,8 +8403,98 @@ class ContentExtractor:
                 },
             )
             summary.update(apply_stats)
-            summary["successful_pages"] = list(result.get("processed_pages") or plan.pages)
-            summary["failed_pages"] = list(result.get("failed_pages") or [])
+
+            # The apply stage normally returns one outcome per selected table.
+            # Fill only missing outcomes for compatibility with older callers,
+            # then make a failed OCR page an explicit page-failure rejection.
+            selected_ids = [str(table_id) for table_id in plan.selected_table_ids]
+            selected_id_set = set(selected_ids)
+            candidate_by_id = {
+                str(candidate.source_table_id): candidate
+                for candidate in plan.candidates
+            }
+            accepted_from_stats = {
+                str(table_id)
+                for table_id in (summary.get("accepted_table_ids") or [])
+                if str(table_id) in selected_id_set
+            }
+            outcomes_by_id: Dict[str, Dict[str, Any]] = {
+                str(outcome.get("table_id")): dict(outcome)
+                for outcome in (summary.get("table_outcomes") or [])
+                if isinstance(outcome, dict)
+                and str(outcome.get("table_id")) in selected_id_set
+            }
+            normalized_outcomes: List[Dict[str, Any]] = []
+            for table_id in selected_ids:
+                candidate = candidate_by_id.get(table_id)
+                outcome = outcomes_by_id.get(table_id, {})
+                outcome["table_id"] = table_id
+                if candidate is not None:
+                    outcome.setdefault("page_number", candidate.page_number)
+                    outcome.setdefault("trigger_reasons", list(candidate.reasons))
+                page = _safe_page(outcome.get("page_number"))
+                if page in failed_page_set:
+                    previous_reason = outcome.get("reason")
+                    if previous_reason and previous_reason != "ocr_page_failed":
+                        outcome.setdefault("underlying_reason", previous_reason)
+                    outcome.update(
+                        status="rejected",
+                        reason="ocr_page_failed",
+                        page_failure=True,
+                    )
+                elif not outcome.get("status"):
+                    if table_id in accepted_from_stats:
+                        outcome.update(
+                            status="accepted",
+                            reason=outcome.get("reason") or "accepted_by_apply_result",
+                        )
+                    else:
+                        outcome.update(
+                            status="rejected",
+                            reason=outcome.get("reason") or "no_unique_compatible_match",
+                        )
+                else:
+                    outcome["status"] = (
+                        "accepted"
+                        if str(outcome.get("status")).lower() == "accepted"
+                        else "rejected"
+                    )
+                normalized_outcomes.append(outcome)
+
+            accepted_ids = [
+                outcome["table_id"]
+                for outcome in normalized_outcomes
+                if outcome.get("status") == "accepted"
+            ]
+            rejected_ids = [
+                outcome["table_id"]
+                for outcome in normalized_outcomes
+                if outcome.get("status") != "accepted"
+            ]
+            summary.update(
+                selected_tables=len(selected_ids),
+                selected_table_ids=selected_ids,
+                selected_pages=sorted(planned_page_set),
+                accepted_tables=len(accepted_ids),
+                accepted_table_ids=accepted_ids,
+                rejected_tables=len(rejected_ids),
+                rejected_table_ids=rejected_ids,
+                table_outcomes=normalized_outcomes,
+                no_match_tables=sum(
+                    outcome.get("reason") == "no_unique_compatible_match"
+                    for outcome in normalized_outcomes
+                ),
+            )
+            summary["status"] = (
+                "completed_partial"
+                if failed_page_set
+                else "completed"
+            )
+            summary["reason"] = (
+                "second_pass_completed_with_page_failures"
+                if failed_page_set
+                else "second_pass_completed"
+            )
             summary["prediction_options"] = plan.prediction_options
         except Exception as exc:
             # The repair layer may improve evidence but must never discard an
@@ -7621,7 +8504,25 @@ class ContentExtractor:
                 f"file={source_path.name}, pages={list(plan.pages)}, error={exc}"
             )
             summary["error"] = str(exc)
+            summary["status"] = "failed"
+            summary["reason"] = "second_pass_execution_failed"
+            summary["successful_pages"] = []
             summary["failed_pages"] = list(plan.pages)
+            summary["prediction_options"] = plan.prediction_options
+            summary["rejected_tables"] = len(plan.selected_table_ids)
+            summary["rejected_table_ids"] = list(plan.selected_table_ids)
+            summary["table_outcomes"] = [
+                {
+                    "table_id": candidate.source_table_id,
+                    "page_number": candidate.page_number,
+                    "status": "rejected",
+                    "reason": "second_pass_failed",
+                    "trigger_reasons": list(candidate.reasons),
+                    "error": str(exc),
+                }
+                for candidate in plan.candidates
+                if candidate.source_table_id in selected_table_ids
+            ]
         summary["elapsed_seconds"] = round(time.perf_counter() - started, 3)
         return summary
 

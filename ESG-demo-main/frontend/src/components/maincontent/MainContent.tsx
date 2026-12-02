@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import { App as AntdApp, Form, Progress } from "antd";
 import type { UploadFile } from "antd/es/upload/interface";
@@ -26,6 +26,25 @@ type ActiveReportJob = {
   progress?: number;
   error?: string | null;
 };
+
+function updateReportJob(
+  jobs: Record<string, ActiveReportJob>,
+  nextJob: ActiveReportJob,
+) {
+  const current = jobs[nextJob.jobId];
+  if (
+    current
+    && current.fileName === nextJob.fileName
+    && current.status === nextJob.status
+    && current.stage === nextJob.stage
+    && current.message === nextJob.message
+    && current.progress === nextJob.progress
+    && current.error === nextJob.error
+  ) {
+    return jobs;
+  }
+  return { ...jobs, [nextJob.jobId]: nextJob };
+}
 
 function normStrList(v: unknown): string[] {
   if (Array.isArray(v)) return v.map((x) => String(x).trim()).filter(Boolean);
@@ -85,7 +104,7 @@ const MainContent: React.FC<MainContentProps> = ({ uploadMode }) => {
   const [activeReportJobs, setActiveReportJobs] = useState<Record<string, ActiveReportJob>>({});
   const [form] = Form.useForm<FileInfoFormValues>();
 
-  const handleBeforeUpload = (files: UploadFile[]) => {
+  const handleBeforeUpload = useCallback((files: UploadFile[]) => {
     if (!files.length) return;
     if (uploadMode === "single" && files.length !== 1) {
       void message.error(t("upload.singleReportLimit"));
@@ -97,7 +116,7 @@ const MainContent: React.FC<MainContentProps> = ({ uploadMode }) => {
     }
     setSelectedUploadFiles(files);
     setIsModalOpen(true);
-  };
+  }, [message, t, uploadMode]);
 
   const handleModalOk = async () => {
     if (uploadSubmitting) return;
@@ -186,30 +205,24 @@ const MainContent: React.FC<MainContentProps> = ({ uploadMode }) => {
       await store.loadFilesFromBackend({ forceFresh: true });
 
       const jobMessageKey = `report-job-${jobId}`;
-      setActiveReportJobs((prev) => ({
-        ...prev,
-        [jobId]: {
-          jobId,
-          fileName: displayName,
-          status: "processing",
-          stage: "queued",
-          message: response.message || t("upload.processingStarted"),
-          progress: 0,
-        },
+      setActiveReportJobs((prev) => updateReportJob(prev, {
+        jobId,
+        fileName: displayName,
+        status: "processing",
+        stage: "queued",
+        message: response.message || t("upload.processingStarted"),
+        progress: 0,
       }));
       apiService.subscribeReportJob(jobId, {
         onEvent: (event) => {
-          setActiveReportJobs((prev) => ({
-            ...prev,
-            [jobId]: {
-              jobId,
-              fileName: displayName,
-              status: event.status,
-              stage: event.stage,
-              message: userFacingJobMessage(event),
-              progress: event.progress,
-              error: event.error,
-            },
+          setActiveReportJobs((prev) => updateReportJob(prev, {
+            jobId,
+            fileName: displayName,
+            status: event.status,
+            stage: event.stage,
+            message: userFacingJobMessage(event),
+            progress: event.progress,
+            error: event.error,
           }));
           void message.open({
             key: jobMessageKey,
@@ -220,16 +233,13 @@ const MainContent: React.FC<MainContentProps> = ({ uploadMode }) => {
         },
         onDone: async (event) => {
           message.destroy(jobMessageKey);
-          setActiveReportJobs((prev) => ({
-            ...prev,
-            [jobId]: {
-              jobId,
-              fileName: displayName,
-              status: event.status,
-              stage: "completed",
-              message: userFacingJobMessage(event),
-              progress: 100,
-            },
+          setActiveReportJobs((prev) => updateReportJob(prev, {
+            jobId,
+            fileName: displayName,
+            status: event.status,
+            stage: "completed",
+            message: userFacingJobMessage(event),
+            progress: 100,
           }));
           window.setTimeout(() => {
             setActiveReportJobs((prev) => {
@@ -275,7 +285,10 @@ const MainContent: React.FC<MainContentProps> = ({ uploadMode }) => {
     form.resetFields();
   };
 
-  const activeJobList = Object.values(activeReportJobs);
+  const activeJobList = useMemo(
+    () => Object.values(activeReportJobs),
+    [activeReportJobs],
+  );
 
   return (
     <>

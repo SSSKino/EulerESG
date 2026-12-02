@@ -586,6 +586,41 @@ def _enrich_visual_blocks(blocks: list[dict[str, Any]], payload: dict[str, Any])
                     block["confidence"] = _percentile10(scores)
 
 
+_NATIVE_TABLE_HEADER_FIELDS = (
+    "header_source",
+    "header_cells",
+    "header_paths",
+    "cell_roles",
+    "header_levels",
+)
+
+
+def _json_safe_table_header_value(value: Any) -> Any:
+    """Return a detached JSON-safe header value, or None for unsafe shapes."""
+    if not isinstance(value, (str, list, dict)):
+        return None
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        return json.loads(encoded)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _native_table_header_semantics(
+    table: dict[str, Any],
+    ocr: dict[str, Any],
+) -> dict[str, Any]:
+    """Preserve native worker/Paddle semantics without rewriting its HTML."""
+    semantics: dict[str, Any] = {}
+    for key in _NATIVE_TABLE_HEADER_FIELDS:
+        for source in (table, ocr):
+            safe_value = _json_safe_table_header_value(source.get(key))
+            if safe_value is not None:
+                semantics[key] = safe_value
+                break
+    return semantics
+
+
 def _table_record(
     table: dict[str, Any],
     page: dict[str, Any],
@@ -623,6 +658,7 @@ def _table_record(
         for reference in references
         if json_path and root and (path := _resolve_image_reference(reference, json_path, root)) is not None
     ]
+    native_header_semantics = _native_table_header_semantics(table, ocr)
     return {
         **{key: value for key, value in page.items() if not key.startswith("_")},
         "block_id": table.get("block_id", block_id),
@@ -647,6 +683,7 @@ def _table_record(
         "source_image_paths": references,
         "asset_ids": [],
         "parse_pass": 1,
+        **native_header_semantics,
         "_resolved_image_paths": resolved,
     }
 

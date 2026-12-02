@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import React, { useMemo, useRef } from "react";
 import { Layout, Upload } from "antd";
 import { InboxOutlined } from "@ant-design/icons";
 import type { UploadFile } from "antd/es/upload/interface";
@@ -19,7 +19,7 @@ const UploadArea: React.FC<UploadAreaProps> = ({
   const { t } = useT();
   const batchKeyRef = useRef<string>("");
 
-  const props = {
+  const props = useMemo(() => ({
     name: "file",
     multiple: uploadMode === "multi",
     accept: ".pdf,application/pdf",
@@ -37,7 +37,7 @@ const UploadArea: React.FC<UploadAreaProps> = ({
       }
       return Upload.LIST_IGNORE;
     },
-  };
+  }), [onBeforeUpload, uploadMode]);
 
   return (
     <Layout
@@ -76,4 +76,4 @@ const UploadArea: React.FC<UploadAreaProps> = ({
   );
 };
 
-export default UploadArea;
+export default React.memo(UploadArea);

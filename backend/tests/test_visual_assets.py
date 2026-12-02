@@ -5,6 +5,7 @@ from pathlib import Path
 from esg_encoding.models import ProcessingConfig
 from esg_encoding.visual_assets import (
     append_visual_markers,
+    collect_table_records,
     normalize_bbox,
     promote_visual_assets,
     load_visual_manifest,
@@ -103,6 +104,96 @@ def test_paddleocr_v16_layout_keeps_global_page_geometry_and_table_link(tmp_path
     assert table["ocr_confidence"] == 0.94
     assert table["asset_ids"] == [table_asset["asset_id"]]
     assert table_asset["table_ids"] == [table["table_id"]]
+
+
+def test_native_table_header_semantics_survive_collection_and_manifest(tmp_path: Path):
+    worker = tmp_path / "worker"
+    output = worker / "page_0001_part_01"
+    output.mkdir(parents=True)
+    table_html = (
+        "<table><tr><td>Metric</td><td>FY24</td></tr>"
+        "<tr><td>Energy</td><td>12</td></tr></table>"
+    )
+    header_cells = [
+        {
+            "row_index": 0,
+            "col_index": 0,
+            "text": "Metric",
+            "cell_role": "column_header",
+            "header_level": 1,
+        },
+        {
+            "row_index": 0,
+            "col_index": 1,
+            "text": "FY24",
+            "cell_role": "column_header",
+            "header_level": 1,
+        },
+    ]
+    (output / "report_res.json").write_text(
+        json.dumps(
+            {
+                "page_index": 0,
+                "width": 200,
+                "height": 400,
+                "table_res_list": [
+                    {
+                        "pred_html": table_html,
+                        "header_source": "paddle_native",
+                        "header_cells": header_cells,
+                        "header_paths": [["Metric"], ["FY24"]],
+                        # An invalid table-level scalar must not mask the valid
+                        # nested OCR value.
+                        "cell_roles": 7,
+                        "table_ocr_pred": {
+                            "cell_roles": [
+                                "column_header",
+                                "column_header",
+                                "data",
+                                "data",
+                            ],
+                            "header_levels": {"0": 1, "1": 1},
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    collected = collect_table_records(worker)
+    assert len(collected) == 1
+    table = collected[0]
+    assert table["pred_html"] == table_html
+    assert table["header_source"] == "paddle_native"
+    assert table["header_cells"] == header_cells
+    assert table["header_paths"] == [["Metric"], ["FY24"]]
+    assert table["cell_roles"] == [
+        "column_header",
+        "column_header",
+        "data",
+        "data",
+    ]
+    assert table["header_levels"] == {"0": 1, "1": 1}
+
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"pdf")
+    promote_visual_assets(worker, pdf)
+    manifest = json.loads(
+        (tmp_path / "report_visual_assets" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    persisted = manifest["tables"][0]
+    assert persisted["pred_html"] == table_html
+    for key in (
+        "header_source",
+        "header_cells",
+        "header_paths",
+        "cell_roles",
+        "header_levels",
+    ):
+        assert persisted[key] == table[key]
 
 
 def test_real_v16_res_wrapper_assigns_layout_scores_and_footnotes_one_to_one(tmp_path: Path):

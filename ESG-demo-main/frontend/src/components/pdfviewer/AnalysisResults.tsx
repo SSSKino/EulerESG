@@ -1,7 +1,7 @@
-import React, { useMemo, useEffect, useState } from "react";
+import React, { useCallback, useMemo, useEffect, useState } from "react";
 import { Table, Tag, Popover, Spin, Alert } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useFileStore } from "@/store/useFileStore";
+import { useFileStore, type File as ReportFile } from "@/store/useFileStore";
 import { apiService } from "@/lib/api";
 import { useT } from "@/i18n/useT";
 import { normalizeDisclosureStatus } from "@/lib/complianceSummary";
@@ -458,13 +458,19 @@ const AnalysisResults: React.FC<AnalysisResultsProps> = ({
 }) => {
   const { t } = useT();
 
-  const files = useFileStore((state) => state.files);
-  const currentFile =
-    files.find(
-      (file) =>
-        file.file_id === fileId &&
-        ((scopeKey && file.analysis_scope_key === scopeKey) || (!scopeKey && !file.analysis_scope_key))
-    ) || files.find((file) => file.file_id === fileId);
+  const selectCurrentFile = useCallback(
+    (state: { files: ReportFile[] }) =>
+      state.files.find(
+        (file) =>
+          file.file_id === fileId &&
+          ((scopeKey && file.analysis_scope_key === scopeKey)
+            || (!scopeKey && !file.analysis_scope_key)),
+      ) || state.files.find((file) => file.file_id === fileId),
+    [fileId, scopeKey],
+  );
+  // Selecting the active row instead of the whole directory keeps this large
+  // results table stable when an unrelated report receives a progress update.
+  const currentFile = useFileStore(selectCurrentFile);
   const industry = currentFile?.industry;
   const semiIndustry = currentFile?.semiIndustry;
   const requestedFileId = fileId || currentFile?.file_id;

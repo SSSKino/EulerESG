@@ -21,6 +21,7 @@ import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from ..models import ESGMetric, SemanticExpansion
+from .metric_classification import _normalize_metric_unit
 
 _GENERIC_TERMS = {
     "the", "and", "or", "of", "to", "in", "for", "with", "by", "from", "as", "on", "at",
@@ -112,6 +113,27 @@ def _as_list(value: Any) -> List[str]:
         return [str(x).strip() for x in value if str(x).strip()]
     text = str(value).strip()
     return [text] if text else []
+
+
+def _without_standalone_unit_placeholders(values: Iterable[Any]) -> List[str]:
+    """Remove unit placeholders when they are standalone lexical signals.
+
+    A number of SASB source records encode narrative metrics with ``unit`` (and
+    occasionally generated keywords/aliases) set to values such as ``n/a`` or
+    ``not applicable``.  Those markers are metadata, not report language.  They
+    must not become exact-alias/BM25/dense retrieval terms, where a literal
+    ``N/A`` in an unrelated table could otherwise look like metric evidence.
+
+    This deliberately checks the *whole* candidate through the shared unit
+    normalizer.  Phrases that merely contain an ``NA`` substring (for example,
+    ``NA disclosure process``) are retained.
+    """
+    return _dedupe_keep_order(
+        cleaned
+        for value in values
+        for cleaned in [str(value or "").strip()]
+        if cleaned and _normalize_metric_unit(cleaned)
+    )
 
 
 def compile_metric_code_patterns(
@@ -210,8 +232,8 @@ def _definition_phrases(definition: str, limit: int = 8) -> List[str]:
 
 
 def _unit_aliases(unit: str) -> List[str]:
-    normalized = normalize_metric_text(unit)
-    if not normalized or normalized in {"n/a", "na", "none"}:
+    normalized = normalize_metric_text(_normalize_metric_unit(unit))
+    if not normalized:
         return []
     aliases = {normalized, normalized.replace(" ", "")}
     if "percent" in normalized or normalized == "%":
@@ -239,7 +261,10 @@ def _normalized_signal_set(values: Iterable[str]) -> set[str]:
 
 
 def _unit_signal_set(unit: str) -> set[str]:
-    return _normalized_signal_set([unit, *_unit_aliases(unit), *_GENERIC_UNIT_SIGNALS])
+    normalized_unit = _normalize_metric_unit(unit)
+    return _normalized_signal_set(
+        [normalized_unit, *_unit_aliases(normalized_unit), *_GENERIC_UNIT_SIGNALS]
+    )
 
 
 def _topic_signal_set(topic: str) -> set[str]:
@@ -294,18 +319,20 @@ def _profile_from_dict(data: Mapping[str, Any]) -> MetricRetrievalProfile:
     metric_name = str(data.get("metric_name") or data.get("metric") or data.get("canonical_label") or "").strip()
     metric_id = str(data.get("metric_id") or metric_code or metric_name).strip()
     canonical_label = str(data.get("canonical_label") or metric_name or metric_code or metric_id).strip()
-    unit = str(data.get("unit") or "").strip()
+    unit = _normalize_metric_unit(data.get("unit"))
     topic = str(data.get("topic") or data.get("sasb_topic") or "").strip()
     definition = str(data.get("definition") or data.get("description") or "").strip()
     unit_signals = _unit_signal_set(unit)
     topic_signals = _topic_signal_set(topic)
     aliases = _without_standalone_signals(
-        _as_list(data.get("aliases"))
-        + _metric_name_variants(metric_name)
-        + _as_list(data.get("metric")),
+        _without_standalone_unit_placeholders(
+            _as_list(data.get("aliases"))
+            + _metric_name_variants(metric_name)
+            + _as_list(data.get("metric"))
+        ),
         unit_signals | _normalized_signal_set([metric_code, topic]),
     )
-    raw_anchor_terms = (
+    raw_anchor_terms = _without_standalone_unit_placeholders(
         _as_list(data.get("anchor_terms"))
         + tokenize_metric_text(" ".join([metric_name, metric_code]))
     )
@@ -314,14 +341,22 @@ def _profile_from_dict(data: Mapping[str, Any]) -> MetricRetrievalProfile:
         unit_signals | topic_signals,
     )[:48]
     bm25_terms = _without_standalone_signals(
-        _as_list(data.get("bm25_terms")) + aliases + anchor_terms,
+        _without_standalone_unit_placeholders(
+            _as_list(data.get("bm25_terms")) + aliases + anchor_terms
+        ),
         unit_signals,
     )
     dense_query = _strip_explicit_unit_context(
         str(data.get("dense_query") or "").strip(),
         unit,
     )
-    dense_queries = _dedupe_keep_order(_as_list(data.get("dense_queries")))
+    # A generated query can itself be the placeholder (for example ``"n/a"``).
+    # Treat that as absent so the canonical fallback query is built below.
+    if not _normalize_metric_unit(dense_query):
+        dense_query = ""
+    dense_queries = _without_standalone_unit_placeholders(
+        _as_list(data.get("dense_queries"))
+    )
     evidence_hints = dict(data.get("evidence_hints") or {})
     extraction_hints = dict(data.get("extraction_hints") or {})
     direct_disclosure_rules = dict(
@@ -360,7 +395,9 @@ def _profile_from_dict(data: Mapping[str, Any]) -> MetricRetrievalProfile:
         dense_query=dense_query,
         dense_queries=dense_queries,
         anchor_terms=anchor_terms,
-        negative_anchor_terms=_dedupe_keep_order(_as_list(data.get("negative_anchor_terms"))),
+        negative_anchor_terms=_without_standalone_unit_placeholders(
+            _as_list(data.get("negative_anchor_terms"))
+        ),
         preferred_chunk_types=[x.lower() for x in _dedupe_keep_order(_as_list(data.get("preferred_chunk_types")))],
         evidence_hints=evidence_hints,
         extraction_hints=extraction_hints,
@@ -369,7 +406,9 @@ def _profile_from_dict(data: Mapping[str, Any]) -> MetricRetrievalProfile:
             evidence_hints.get("requires_dimension_labels", False)
         ),
         value_type=str(extraction_hints.get("value_type") or "").strip().lower(),
-        expected_units=_dedupe_keep_order(_as_list(extraction_hints.get("expected_units"))),
+        expected_units=_without_standalone_unit_placeholders(
+            _as_list(extraction_hints.get("expected_units"))
+        ),
         year_sensitive=bool(extraction_hints.get("year_sensitive", False)),
         output_shape=str(extraction_hints.get("output_shape") or "").strip().lower(),
         variable_dimensions=_dedupe_keep_order(
@@ -436,7 +475,7 @@ def build_profile_index(profile_dir: Optional[str] = None) -> Dict[str, Any]:
 
 
 def _profile_unit_family(value: object) -> str:
-    unit = normalize_metric_text(value)
+    unit = normalize_metric_text(_normalize_metric_unit(value))
     if not unit:
         return ""
     if "%" in unit or "percent" in unit:
@@ -470,13 +509,14 @@ def _profile_candidate_score(metric: Any, profile: MetricRetrievalProfile) -> fl
                     best_overlap = max(best_overlap, len(metric_tokens & candidate_tokens) / len(metric_tokens | candidate_tokens))
             score += 45.0 * best_overlap
 
-    metric_unit = str(getattr(metric, "unit", "") or "")
+    metric_unit = _normalize_metric_unit(getattr(metric, "unit", None))
+    profile_unit = _normalize_metric_unit(profile.unit)
     if metric_unit:
-        if normalize_metric_text(metric_unit) == normalize_metric_text(profile.unit):
+        if normalize_metric_text(metric_unit) == normalize_metric_text(profile_unit):
             score += 35.0
         else:
             metric_family = _profile_unit_family(metric_unit)
-            profile_family = _profile_unit_family(profile.unit)
+            profile_family = _profile_unit_family(profile_unit)
             if metric_family and metric_family == profile_family:
                 score += 24.0
             elif metric_family and profile_family:
@@ -558,17 +598,24 @@ def build_metric_retrieval_profile(metric: ESGMetric, semantic_expansion: Option
     metric_name = str(getattr(metric, "metric_name", "") or "").strip()
     metric_code = str(getattr(metric, "metric_code", "") or "").strip()
     topic = str(getattr(metric, "sasb_topic", "") or "").strip()
-    unit = str(getattr(metric, "unit", "") or "").strip()
+    unit = _normalize_metric_unit(getattr(metric, "unit", None))
     definition = str(getattr(metric, "definition", "") or getattr(metric, "description", "") or "").strip()
     source = str(getattr(getattr(metric, "source", ""), "value", getattr(metric, "source", "")) or "")
+    metric_keywords = _without_standalone_unit_placeholders(
+        getattr(metric, "keywords", None) or []
+    )
     aliases: List[str] = []
     aliases.extend(_metric_name_variants(metric_name))
-    aliases.extend(str(k) for k in (getattr(metric, "keywords", None) or []) if str(k).strip())
+    aliases.extend(metric_keywords)
     aliases.extend(_definition_phrases(definition, limit=5))
     if semantic_expansion is not None:
         if getattr(semantic_expansion, "semantic_description", None):
             aliases.extend(_definition_phrases(str(semantic_expansion.semantic_description), limit=3))
-        aliases.extend(str(k) for k in (getattr(semantic_expansion, "expanded_keywords", None) or []) if str(k).strip())
+        aliases.extend(
+            _without_standalone_unit_placeholders(
+                getattr(semantic_expansion, "expanded_keywords", None) or []
+            )
+        )
     unit_signals = _unit_signal_set(unit)
     aliases = _without_standalone_signals(
         aliases,
@@ -583,7 +630,7 @@ def build_metric_retrieval_profile(metric: ESGMetric, semantic_expansion: Option
         aliases
         + anchor_terms
         + [metric_name, metric_code, topic]
-        + list(str(k) for k in (getattr(metric, "keywords", None) or []) if str(k).strip()),
+        + metric_keywords,
         unit_signals,
     )
     dense_parts = []
@@ -596,7 +643,9 @@ def build_metric_retrieval_profile(metric: ESGMetric, semantic_expansion: Option
     if definition:
         dense_parts.append(f"Metric definition: {definition}")
     if semantic_expansion is not None and getattr(semantic_expansion, "semantic_description", None):
-        dense_parts.append(f"Semantic expansion: {semantic_expansion.semantic_description}")
+        semantic_description = str(semantic_expansion.semantic_description).strip()
+        if _normalize_metric_unit(semantic_description):
+            dense_parts.append(f"Semantic expansion: {semantic_description}")
     if aliases:
         dense_parts.append("Aliases and report expressions: " + "; ".join(aliases[:24]))
     return MetricRetrievalProfile(
@@ -614,7 +663,9 @@ def build_metric_retrieval_profile(metric: ESGMetric, semantic_expansion: Option
         dense_query="\n".join(dense_parts).strip(),
         anchor_terms=anchor_terms,
         preferred_chunk_types=["table-row", "table", "paragraph", "index", "footnote"],
-        expected_units=_dedupe_keep_order([unit, *_unit_aliases(unit)]),
+        expected_units=_without_standalone_unit_placeholders(
+            [unit, *_unit_aliases(unit)]
+        ),
         year_sensitive=True,
         reject_values_from=[
             "metric_code",
@@ -659,6 +710,13 @@ def content_contains_alias(content: str, alias: str) -> bool:
     """Phrase matcher used by exact-alias search and exact-metric rerank."""
     alias_norm = normalize_metric_text(alias)
     if not alias_norm or len(alias_norm) < 3:
+        return False
+    # ``n/a`` (and related markers) is a metadata placeholder, not a metric
+    # identity.  Reject it even when a legacy/manual profile still carries the
+    # marker in ``aliases``; otherwise any unrelated table cell containing N/A
+    # would be promoted by the exact-alias channel.  Longer phrases containing
+    # the substring (e.g. ``NA disclosure process``) remain valid aliases.
+    if not _normalize_metric_unit(alias):
         return False
     content_norm = normalize_metric_text(content)
     if alias_norm in content_norm:

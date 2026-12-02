@@ -107,6 +107,8 @@ The structure parser converts Paddle HTML tables into table, row, and cell segme
 - `rowspan` and `colspan` are expanded into a logical grid before stable `row_index/col_index` values are assigned.
 - Each cell stores `source_table_id`, `row_header`, `col_header`, `header_path`, `value_text`, `unit`, span values, and parse pass.
 - Multi-level headers are combined into a header path. Years, units, and scale factors can be inherited from the relevant header.
+- The Markdown-to-segment stage reuses one table parse for the parent table and its rows/cells. Semantic header probing examines at most six leading rows; all data rows are still extracted.
+- Inferred headers retain `unverified` status after structured-record enrichment, even when OCR confidence is high. Existing uncertainty notes and review reasons are preserved.
 - Continued tables across pages are joined by table identity and header compatibility, not merely because pages are adjacent.
 - Low structure confidence, low OCR confidence, or unresolved conflicts can trigger high-resolution single-page parsing. A repair is accepted only when table identity, structure, and column semantics remain compatible.
 

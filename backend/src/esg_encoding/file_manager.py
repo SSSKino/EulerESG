@@ -74,6 +74,25 @@ def _ordered_ids_digest(values: List[str]) -> str:
     return hashlib.sha256("\n".join(values).encode("utf-8")).hexdigest()
 
 
+def _json_safe_extraction_diagnostics(value: Any) -> Dict[str, Any]:
+    """Return an isolated JSON-safe diagnostics mapping.
+
+    Extraction diagnostics are operational metadata, so an unexpected value in
+    them must never make otherwise valid report artifacts impossible to save or
+    reload.  The JSON round-trip also prevents callers from mutating the object
+    already stored in file metadata.
+    """
+    if not isinstance(value, dict):
+        return {}
+    try:
+        payload = json.loads(
+            json.dumps(value, ensure_ascii=False, default=str)
+        )
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def _safe_pdf_page_count_from_bytes(pdf_bytes: bytes) -> Optional[int]:
     """Best-effort PDF page count from bytes.
 
@@ -973,6 +992,13 @@ class FileManager:
         np.savez_compressed(emb_path, embeddings=emb_matrix, segment_ids=np.array(seg_ids, dtype=object))
 
         # 3) meta
+        extraction_diagnostics = _json_safe_extraction_diagnostics(
+            getattr(
+                report_content.document_content,
+                "extraction_diagnostics",
+                {},
+            )
+        )
         meta = {
             "file_id": file_id,
             "document_id": report_content.document_id,
@@ -983,6 +1009,7 @@ class FileManager:
             "segment_count": int(len(segments)),
             "embedding_count": int(len(seg_ids)),
             "saved_at": datetime.now().isoformat(),
+            "extraction_diagnostics": extraction_diagnostics,
         }
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1016,6 +1043,9 @@ class FileManager:
                 info["segments_path"] = str(segments_path)
                 info["embeddings_path"] = str(emb_path)
                 info["embeddings_meta_path"] = str(meta_path)
+                info["extraction_diagnostics"] = _json_safe_extraction_diagnostics(
+                    extraction_diagnostics
+                )
                 if metric_paths:
                     info.update(metric_paths)
                 else:
@@ -1093,6 +1123,9 @@ class FileManager:
             seg_ids = [str(x) for x in (seg_ids.tolist() if seg_ids is not None else [])]
 
             content_revision = 1
+            extraction_diagnostics = _json_safe_extraction_diagnostics(
+                info.get("extraction_diagnostics")
+            )
             if meta_path.exists():
                 try:
                     artifact_meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1100,6 +1133,10 @@ class FileManager:
                         1,
                         int(artifact_meta.get("content_revision", 1) or 1),
                     )
+                    if isinstance(artifact_meta.get("extraction_diagnostics"), dict):
+                        extraction_diagnostics = _json_safe_extraction_diagnostics(
+                            artifact_meta.get("extraction_diagnostics")
+                        )
                 except Exception:
                     content_revision = 1
 
@@ -1108,6 +1145,7 @@ class FileManager:
                 "embedding_matrix": emb_matrix,
                 "embedding_segment_ids": seg_ids,
                 "content_revision": content_revision,
+                "extraction_diagnostics": extraction_diagnostics,
                 "segments_path": str(seg_path),
                 "embeddings_path": str(emb_path),
             }

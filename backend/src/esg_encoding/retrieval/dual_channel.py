@@ -147,16 +147,38 @@ class DualChannelRetriever:
             ]
             linked_elapsed = time.perf_counter() - linked_started
 
-            # Internal links form a second, page-bounded retrieval pass. Once
-            # that pass finds evidence, do not run or rerank whole-report dense
-            # candidates for the same metric. A verified exact-Code table row
-            # that already contains real data remains protected: linked pages
-            # supplement that direct evidence instead of replacing it.
-            linked_second_pass = bool(linked_page_results)
+            # A linked-page hit closes whole-report retrieval only when the
+            # bounded target area contains qualified evidence for this exact
+            # metric component. Generic linked-page text is not sufficient.
+            qualified_linked_results = (
+                self._qualified_metric_evidence_results(
+                    report_content,
+                    metric,
+                    profile,
+                    linked_page_results,
+                )
+                if linked_page_results
+                else []
+            )
+            linked_second_pass = bool(qualified_linked_results)
+            linked_year_supplement = (
+                linked_second_pass
+                and self._linked_evidence_needs_whole_report_supplement(
+                    report_content,
+                    metric,
+                    profile,
+                    qualified_linked_results,
+                    [
+                        *protected_exact_code_results,
+                        *exact_alias_results,
+                        *bm25_results,
+                    ],
+                )
+            )
             semantic_started = time.perf_counter()
             semantic_results: List[RetrievalResult] = []
             if (
-                not linked_second_pass
+                (not linked_second_pass or linked_year_supplement)
                 and getattr(self.config, "use_semantic_retrieval", True)
                 and profile.dense_query
             ):
@@ -166,6 +188,32 @@ class DualChannelRetriever:
                     semantic_expansion,
                     apply_reranker=False,
                 )
+
+            whole_report_supplement: List[RetrievalResult] = []
+            if linked_year_supplement:
+                excluded_ids = {
+                    result.segment_id
+                    for result in [
+                        *linked_page_results,
+                        *protected_exact_code_results,
+                        *link_trigger_results,
+                    ]
+                }
+                whole_report_supplement = self._select_link_whole_report_supplement(
+                    report_content,
+                    metric,
+                    profile,
+                    [*exact_alias_results, *bm25_results, *semantic_results],
+                    excluded_ids=excluded_ids,
+                )
+                selected_ids = {
+                    result.segment_id for result in whole_report_supplement
+                }
+                semantic_results = [
+                    result
+                    for result in semantic_results
+                    if result.segment_id in selected_ids
+                ]
             semantic_elapsed = time.perf_counter() - semantic_started
 
             if linked_second_pass:
@@ -174,11 +222,25 @@ class DualChannelRetriever:
                     protected_exact_code_results,
                     capacity=len(linked_page_results) + len(protected_exact_code_results),
                 )
+                existing_keyword_ids = {
+                    item.segment_id for item in effective_keyword_results
+                }
+                semantic_ids = {result.segment_id for result in semantic_results}
+                effective_keyword_results.extend(
+                    result
+                    for result in whole_report_supplement
+                    if result.segment_id not in semantic_ids
+                    and result.segment_id not in existing_keyword_ids
+                )
                 channel_results = {
                     "exact_code": protected_exact_code_results,
                     "linked_page_category": linked_category_results,
                     "linked_page": linked_other_results,
                 }
+                if whole_report_supplement:
+                    channel_results["whole_report_supplement"] = (
+                        whole_report_supplement
+                    )
             else:
                 effective_keyword_results = (
                     exact_code_results + exact_alias_results + bm25_results
@@ -232,6 +294,9 @@ class DualChannelRetriever:
                 f"linked={linked_elapsed:.2f}s, "
                 f"mode={'linked_second_pass' if linked_second_pass else 'whole_report'}, "
                 f"link_triggers={len(link_trigger_results)}, "
+                f"linked_candidates={len(linked_page_results)}, "
+                f"qualified_linked={len(qualified_linked_results)}, "
+                f"whole_report_supplement={len(whole_report_supplement)}, "
                 f"protected_exact_data={len(protected_exact_code_results)}, "
                 f"link_fallback_code_rows={len(link_code_context_results) if not linked_second_pass else 0}, "
                 f"discovery_candidates={len(exact_code_results) + len(exact_alias_results) + len(bm25_results)}"
@@ -518,6 +583,391 @@ class DualChannelRetriever:
             if len(normalize_metric_text(unit)) >= 3
         )
 
+    @staticmethod
+    def _target_year(metric: ESGMetric, config: ProcessingConfig) -> Optional[int]:
+        for raw_year in (
+            getattr(metric, "target_year", None),
+            getattr(metric, "reporting_year", None),
+            getattr(metric, "year", None),
+            getattr(config, "target_year", None),
+            os.getenv("REPORT_TARGET_YEAR"),
+        ):
+            try:
+                candidate_year = int(raw_year)
+            except (TypeError, ValueError):
+                continue
+            if 1900 <= candidate_year <= 2100:
+                return candidate_year
+        return None
+
+    @staticmethod
+    def _years_from_text(value: object) -> set[int]:
+        text = str(value or "")
+        years = {
+            int(match.group(0))
+            for match in re.finditer(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text)
+        }
+        for match in re.finditer(
+            r"\b(?:FY|CY|fiscal\s+year)\s*['\u2019]?\s*(\d{2})(?!\d)",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            years.add(2000 + int(match.group(1)))
+        return {year for year in years if 1900 <= year <= 2100}
+
+    @classmethod
+    def _segment_years(cls, segment) -> set[int]:
+        if segment is None:
+            return set()
+        data = getattr(segment, "structured_data", None)
+        data = data if isinstance(data, dict) else {}
+        values = [
+            getattr(segment, "content", ""),
+            cls._segment_field(segment, "row_header"),
+            cls._segment_field(segment, "col_header", "column_header"),
+            cls._segment_field(segment, "value_text", "cell_value", "value"),
+            data.get("year"),
+            data.get("reporting_year"),
+            data.get("fiscal_year"),
+            data.get("period"),
+            data.get("header_path"),
+        ]
+        years: set[int] = set()
+        for value in values:
+            years.update(cls._years_from_text(value))
+        return years
+
+    @staticmethod
+    def _profile_declares_single_period(profile) -> bool:
+        rules = dict(getattr(profile, "year_rules", None) or {})
+        if rules.get("extract_all_reported_years") is False:
+            return True
+        if any(
+            rules.get(key) is True
+            for key in (
+                "single_period_only",
+                "single_period_metric",
+                "requires_single_period",
+            )
+        ):
+            return True
+        period_scope = str(
+            rules.get("period_scope") or rules.get("periodicity") or ""
+        ).strip().lower()
+        return period_scope in {"single", "single_period", "single-period"}
+
+    @classmethod
+    def _row_and_table_years(
+        cls,
+        row_key: tuple[str, int],
+        by_row: Dict[tuple[str, int], List[object]],
+    ) -> tuple[set[int], set[int]]:
+        row_years: set[int] = set()
+        for segment in by_row.get(row_key, []):
+            row_years.update(cls._segment_years(segment))
+
+        table_years: set[int] = set()
+        table_scope = row_key[0]
+        for candidate_key, candidate_segments in by_row.items():
+            if candidate_key[0] != table_scope:
+                continue
+            for segment in candidate_segments:
+                table_years.update(cls._segment_years(segment))
+        return row_years, table_years
+
+    def _year_sensitive_shortcut_allowed(
+        self,
+        metric: ESGMetric,
+        profile,
+        row_key: tuple[str, int],
+        by_row: Dict[tuple[str, int], List[object]],
+    ) -> bool:
+        row_years, table_years = self._row_and_table_years(row_key, by_row)
+        target_year = self._target_year(metric, self.config)
+        if target_year is not None:
+            return target_year in row_years
+        if not bool(getattr(profile, "year_sensitive", False)):
+            return True
+        if self._profile_declares_single_period(profile):
+            return True
+        return bool(table_years) and table_years.issubset(row_years)
+
+    @classmethod
+    def _metric_evidence_context(
+        cls,
+        result: RetrievalResult,
+        segment,
+        row_segments: Sequence[object],
+    ) -> str:
+        values: List[str] = [str(getattr(result, "content", "") or "")]
+        for related in row_segments or ([segment] if segment is not None else []):
+            values.extend(
+                str(value or "")
+                for value in (
+                    getattr(related, "content", ""),
+                    cls._segment_field(related, "row_header"),
+                    cls._segment_field(related, "col_header", "column_header"),
+                    cls._segment_field(
+                        related,
+                        "value_text",
+                        "cell_value",
+                        "value",
+                    ),
+                    cls._segment_field(related, "unit", "cell_unit", "raw_unit"),
+                )
+                if str(value or "").strip()
+            )
+        return "\n".join(dict.fromkeys(value for value in values if value.strip()))
+
+    def _qualified_metric_evidence_results(
+        self,
+        report_content: ReportContent,
+        metric: ESGMetric,
+        profile,
+        results: Sequence[RetrievalResult],
+    ) -> List[RetrievalResult]:
+        """Return evidence that can safely represent the current metric component."""
+        segments = list(report_content.document_content.segments or [])
+        by_id = {
+            str(getattr(segment, "segment_id", "") or ""): segment
+            for segment in segments
+        }
+        by_row: Dict[tuple[str, int], List[object]] = {}
+        for segment in segments:
+            row_key = self._row_key(segment)
+            if row_key is not None:
+                by_row.setdefault(row_key, []).append(segment)
+
+        hints = dict(getattr(profile, "evidence_hints", None) or {})
+        direct_rules = dict(getattr(profile, "direct_disclosure_rules", None) or {})
+        requires_numeric = hints.get("requires_numeric_value")
+        if requires_numeric is None:
+            requires_numeric = _is_quantitative_metric(metric)
+        requires_identity = bool(hints.get("requires_metric_identity", True))
+        requires_component = bool(
+            direct_rules.get("requires_component_label_when_code_shared", False)
+            or getattr(profile, "requires_dimension_labels", False)
+            or getattr(profile, "requires_value_label", False)
+        )
+        identity_aliases = self._profile_identity_aliases(profile)
+        metric_terms = self._linked_metric_terms(metric)
+        blocked_anchors = {
+            normalize_metric_text(value)
+            for value in (
+                getattr(profile, "metric_code", ""),
+                getattr(profile, "topic", ""),
+                getattr(profile, "unit", ""),
+                "percent",
+                "percentage",
+                "pct",
+            )
+            if str(value or "").strip()
+        }
+        meaningful_anchors = [
+            str(anchor)
+            for anchor in (getattr(profile, "anchor_terms", None) or [])
+            if normalize_metric_text(anchor)
+            and normalize_metric_text(anchor) not in blocked_anchors
+            and normalize_metric_text(anchor) not in {"value", "data", "total"}
+            and re.search(r"[a-z0-9]", normalize_metric_text(anchor))
+        ]
+
+        qualified: List[RetrievalResult] = []
+        seen = set()
+        for result in results:
+            if result.segment_id in seen:
+                continue
+            segment = by_id.get(str(result.segment_id or ""))
+            if segment is None:
+                continue
+            row_key = self._row_key(segment)
+            row_segments = by_row.get(row_key, []) if row_key is not None else []
+            context = self._metric_evidence_context(
+                result,
+                segment,
+                row_segments,
+            )
+            has_real_data = self._segment_has_real_data(
+                segment,
+                profile,
+                row_segments,
+            )
+            if requires_numeric and not has_real_data:
+                continue
+            if (
+                hints.get("reject_navigation_only", True)
+                and self._is_index_context(context)
+                and not has_real_data
+            ):
+                continue
+
+            alias_matches = [
+                alias
+                for alias in identity_aliases
+                if content_contains_alias(context, alias)
+            ]
+            metric_hits = self._linked_metric_hit_count(
+                context,
+                metric,
+                metric_terms,
+            )
+            anchor_matches = [
+                anchor
+                for anchor in meaningful_anchors
+                if content_contains_alias(context, anchor)
+            ]
+            has_identity = bool(
+                alias_matches
+                or metric_hits
+                or len(anchor_matches) >= 2
+            )
+            if requires_identity and not has_identity:
+                continue
+
+            negative_matches = [
+                term
+                for term in (getattr(profile, "negative_anchor_terms", None) or [])
+                if content_contains_alias(context, str(term or ""))
+            ]
+            category_adjustment = self._linked_category_adjustment(context, metric)
+            if requires_component:
+                if not (alias_matches or metric_hits):
+                    continue
+                if negative_matches or category_adjustment < 0:
+                    continue
+            elif negative_matches and not alias_matches and metric_hits == 0:
+                continue
+
+            if (
+                requires_numeric
+                and hints.get("requires_unit", False)
+                and not self._row_has_expected_unit(context, profile)
+            ):
+                continue
+            qualified.append(result)
+            seen.add(result.segment_id)
+        return qualified
+
+    @classmethod
+    def _result_year_sets(
+        cls,
+        report_content: ReportContent,
+        results: Sequence[RetrievalResult],
+    ) -> tuple[set[int], set[int], bool]:
+        segments = list(report_content.document_content.segments or [])
+        by_id = {
+            str(getattr(segment, "segment_id", "") or ""): segment
+            for segment in segments
+        }
+        by_row: Dict[tuple[str, int], List[object]] = {}
+        for segment in segments:
+            row_key = cls._row_key(segment)
+            if row_key is not None:
+                by_row.setdefault(row_key, []).append(segment)
+
+        evidence_years: set[int] = set()
+        table_scopes: set[str] = set()
+        for result in results:
+            segment = by_id.get(str(result.segment_id or ""))
+            if segment is None:
+                evidence_years.update(cls._years_from_text(result.content))
+                continue
+            row_key = cls._row_key(segment)
+            if row_key is None:
+                evidence_years.update(cls._segment_years(segment))
+                continue
+            table_scopes.add(row_key[0])
+            for related in by_row.get(row_key, []):
+                evidence_years.update(cls._segment_years(related))
+
+        table_years: set[int] = set()
+        for row_key, row_segments in by_row.items():
+            if row_key[0] not in table_scopes:
+                continue
+            for segment in row_segments:
+                table_years.update(cls._segment_years(segment))
+        return evidence_years, table_years, bool(table_scopes)
+
+    def _linked_evidence_needs_whole_report_supplement(
+        self,
+        report_content: ReportContent,
+        metric: ESGMetric,
+        profile,
+        linked_results: Sequence[RetrievalResult],
+        discovery_results: Sequence[RetrievalResult],
+    ) -> bool:
+        if not bool(getattr(profile, "year_sensitive", False)):
+            return False
+        if self._profile_declares_single_period(profile):
+            return False
+
+        linked_years, table_years, has_table_scope = self._result_year_sets(
+            report_content,
+            linked_results,
+        )
+        target_year = self._target_year(metric, self.config)
+        if target_year is not None:
+            return target_year not in linked_years
+
+        qualified_discovery = self._qualified_metric_evidence_results(
+            report_content,
+            metric,
+            profile,
+            discovery_results,
+        )
+        discovery_years, _, _ = self._result_year_sets(
+            report_content,
+            qualified_discovery,
+        )
+        if discovery_years - linked_years:
+            return True
+        return not (
+            linked_years
+            and has_table_scope
+            and table_years
+            and table_years.issubset(linked_years)
+        )
+
+    def _select_link_whole_report_supplement(
+        self,
+        report_content: ReportContent,
+        metric: ESGMetric,
+        profile,
+        candidates: Sequence[RetrievalResult],
+        *,
+        excluded_ids: set[str],
+    ) -> List[RetrievalResult]:
+        try:
+            limit = max(
+                1,
+                int(os.getenv("REPORT_LINK_WHOLE_REPORT_SUPPLEMENT_K", "8") or "8"),
+            )
+        except (TypeError, ValueError):
+            limit = 8
+
+        deduped: Dict[str, RetrievalResult] = {}
+        for candidate in candidates:
+            if not candidate.segment_id or candidate.segment_id in excluded_ids:
+                continue
+            current = deduped.get(candidate.segment_id)
+            if current is None or float(candidate.score or 0.0) > float(
+                current.score or 0.0
+            ):
+                deduped[candidate.segment_id] = candidate
+        ranked = exact_metric_rerank(
+            list(deduped.values()),
+            metric=metric,
+            profile=profile,
+            report_content=report_content,
+            top_k=len(deduped),
+        )
+        return self._prepare_unified_rerank_candidates(
+            ranked,
+            report_content,
+            profile,
+            limit=limit,
+        )
+
     def _pre_rerank_exact_code_data_results(
         self,
         report_content: ReportContent,
@@ -599,24 +1049,11 @@ class DualChannelRetriever:
             if not self._row_has_expected_unit(row_text, profile):
                 return []
 
-        target_year = None
-        for raw_year in (
-            getattr(metric, "target_year", None),
-            getattr(metric, "reporting_year", None),
-            getattr(metric, "year", None),
-            getattr(self.config, "target_year", None),
-            os.getenv("REPORT_TARGET_YEAR"),
-        ):
-            try:
-                candidate_year = int(raw_year)
-            except (TypeError, ValueError):
-                continue
-            if 1900 <= candidate_year <= 2100:
-                target_year = candidate_year
-                break
-        if target_year is not None and not re.search(
-            rf"(?<!\d){target_year}(?!\d)",
-            row_text,
+        if not self._year_sensitive_shortcut_allowed(
+            metric,
+            profile,
+            row_key,
+            by_row,
         ):
             return []
 

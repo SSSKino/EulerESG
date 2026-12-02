@@ -262,6 +262,13 @@ class DocumentContent(BaseModel):
         ge=1,
         description="Explicit retrieval-corpus revision; bump after in-place segment edits",
     )
+    extraction_diagnostics: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "JSON-safe extraction diagnostics, including table second-pass "
+            "selection, acceptance and rejection summaries"
+        ),
+    )
     created_at: datetime = Field(default_factory=datetime.now, description="Creation time")
 
 

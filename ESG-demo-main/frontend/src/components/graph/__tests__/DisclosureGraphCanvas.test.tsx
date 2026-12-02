@@ -944,6 +944,58 @@ describe("DisclosureGraphCanvas G6 event and reset contract", () => {
     expect(graph.layout).toHaveBeenCalledTimes(1);
   });
 
+  it("reuses the graph instance when data crosses the live-force threshold", async () => {
+    const ref = createRef<DisclosureGraphCanvasHandle>();
+    const handlers = callbacks();
+    const nodes = Array.from({ length: 350 }, (_, index): GraphDisplayNode => ({
+      id: `metric-${index}`,
+      type: "metric",
+      label: `Metric ${index}`,
+      properties: { metric_code: `CODE-${index}` },
+    }));
+    const thresholdData: GraphDisplayData = {
+      nodes,
+      edges: [],
+      underlyingDisclosureCount: 350,
+    };
+    const props = {
+      graphRevision: "threshold-revision",
+      layout: "force" as const,
+      positionStorageKey: "live-force-threshold-positions",
+      resetNonce: 0,
+      showMinimap: false,
+      ...handlers,
+    };
+    const view = render(
+      <DisclosureGraphCanvas ref={ref} data={thresholdData} {...props} />,
+    );
+    const graph = await graphReady();
+    expect(g6Behavior(graph, "drag-element-force").enable({ nativeEvent: {} })).toBe(true);
+
+    const expandedData: GraphDisplayData = {
+      nodes: [
+        ...nodes,
+        {
+          id: "metric-350",
+          type: "metric",
+          label: "Metric 350",
+          properties: { metric_code: "CODE-350" },
+        },
+      ],
+      edges: [],
+      underlyingDisclosureCount: 351,
+    };
+    view.rerender(
+      <DisclosureGraphCanvas ref={ref} data={expandedData} {...props} />,
+    );
+
+    await waitFor(() => expect(graph.setData).toHaveBeenCalledTimes(1));
+    expect(graphHarness.instances).toHaveLength(1);
+    expect(graph.destroy).not.toHaveBeenCalled();
+    expect(g6Behavior(graph, "drag-element-force").enable({ nativeEvent: {} })).toBe(false);
+    expect(g6Behavior(graph, "drag-element").enable({ nativeEvent: {} })).toBe(true);
+  });
+
   it("redraws property changes without rerunning a non-force layout", async () => {
     const ref = createRef<DisclosureGraphCanvasHandle>();
     const handlers = callbacks();
