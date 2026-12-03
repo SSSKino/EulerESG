@@ -39,8 +39,7 @@ ENV EMBEDDING_MODEL=microsoft/harrier-oss-v1-0.6b \
     HIPPO_MAX_CACHED_INDEXES=1
 
 # Backend submits PaddleOCR-VL page batches through Redis.
-ENV PARSER_BACKEND=paddleocr \
-    PADDLEOCR_VL_TIMEOUT=10800
+ENV PADDLEOCR_VL_TIMEOUT=10800
 
 WORKDIR /workspace/backend
 

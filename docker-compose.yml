@@ -20,8 +20,14 @@ x-paddleocr-shared-env: &paddleocr-shared-env
   PADDLEOCR_SHARED_DIR_MODE: '0777'
   PADDLEOCR_SHARED_FILE_MODE: '0666'
 
+x-paddleocr-model-env: &paddleocr-model-env
+  HOME: /home/paddleocr
+  PADDLE_PDX_MODEL_SOURCE: modelscope
+  PADDLEOCR_DEFAULT_MODEL_SOURCE: modelscope
+  PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
+
 x-paddleocr-worker-env: &paddleocr-worker-env
-  <<: *paddleocr-shared-env
+  <<: [*paddleocr-shared-env, *paddleocr-model-env]
   # 完整 PaddleOCR-VL v1.6 模型配置。worker 只负责解析已经拆好的 batch。
   PADDLEOCR_PIPELINE_VERSION: v1.6
   PADDLEOCR_DEVICE: gpu:0
@@ -53,12 +59,6 @@ x-paddleocr-worker-env: &paddleocr-worker-env
   PADDLEOCR_PROCESSING_RECOVERY_INTERVAL_SECONDS: '15'
   PADDLEOCR_WORKER_HEARTBEAT_TTL_SECONDS: '90'
   PADDLEOCR_INPUT_WAIT_SECONDS: '120'
-  HOME: /home/paddleocr
-
-  # 固定下载源，避免 HuggingFace 中断后自动切到证书异常的 aistudio/gitea-cdn。
-  PADDLE_PDX_MODEL_SOURCE: modelscope
-  PADDLEOCR_DEFAULT_MODEL_SOURCE: modelscope
-  PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
   PADDLEOCR_MODEL_CACHE_DIR: /home/paddleocr/.paddlex/official_models
   PADDLEOCR_CLEAN_BAD_MODEL_CACHE: 'true'
   PADDLEOCR_MODEL_LOAD_MAX_RETRIES: '1'
@@ -76,7 +76,13 @@ x-paddleocr-worker-env: &paddleocr-worker-env
   PADDLEOCR_RESTART_AFTER_TASKS: '500'
   PADDLEOCR_EXIT_ON_TASK_FAILURE: 'true'
 
+x-gpu-runtime: &gpu-runtime
+  gpus: all
+  shm_size: 32gb
+  ipc: host
+
 x-paddleocr-worker-base: &paddleocr-worker-base
+  <<: *gpu-runtime
   build:
     context: ./backend/paddleocr_vl
     dockerfile: Dockerfile
@@ -84,20 +90,41 @@ x-paddleocr-worker-base: &paddleocr-worker-base
   user: "0:0"
   restart: unless-stopped
   command: ["python", "/workspace/paddleocr_vl_service/worker.py"]
-  depends_on:
-    redis:
-      condition: service_healthy
   volumes:
     - ./uploads:/workspace/uploads
     - paddleocr_paddlex:/home/paddleocr/.paddlex
     - paddleocr_cache:/root/.cache
     - modelscope_cache:/root/.cache/modelscope
-  gpus: all
-  shm_size: 32gb
-  ipc: host
-  ulimits:
+  ulimits: &gpu-process-ulimits
     memlock: -1
     stack: 67108864
+
+x-paddleocr-inference-dependencies: &paddleocr-inference-dependencies
+  redis:
+    condition: service_healthy
+  paddleocr-vlm-server:
+    condition: service_healthy
+
+x-backend-base: &backend-base
+  build:
+    context: ./backend
+    dockerfile: Dockerfile
+  image: euleresg-backend:dev
+  env_file:
+    - ./backend/config/.env
+
+x-backend-model-env: &backend-model-env
+  PYTHONPATH: /workspace/backend/src
+  HF_HOME: /root/.cache/huggingface
+  HF_ENDPOINT: https://huggingface.co
+  HF_HUB_DISABLE_XET: '1'
+  HF_HUB_ENABLE_HF_TRANSFER: '0'
+  HF_HUB_DOWNLOAD_TIMEOUT: '1200'
+  HF_HUB_ETAG_TIMEOUT: '120'
+  EMBEDDING_MODEL: microsoft/harrier-oss-v1-0.6b
+  RERANK_MODEL: Qwen/Qwen3-Reranker-4B
+  HIPPO_ENABLED: ${HIPPO_ENABLED:-true}
+  HIPPO_EMBEDDING_MODEL: ${HIPPO_EMBEDDING_MODEL:-facebook/contriever}
 
 services:
   redis:
@@ -114,14 +141,12 @@ services:
 
   # 只承载 VLM 生成阶段。vLLM 会把来自同页/多页的版面块做连续批处理。
   paddleocr-vlm-server:
+    <<: *gpu-runtime
     image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server:latest-nvidia-gpu
     user: "0:0"
     restart: unless-stopped
     environment:
-      HOME: /home/paddleocr
-      PADDLE_PDX_MODEL_SOURCE: modelscope
-      PADDLEOCR_DEFAULT_MODEL_SOURCE: modelscope
-      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: 'True'
+      <<: *paddleocr-model-env
       # The service is internal-only. These routes let the backend release the
       # vLLM GPU allocation between OCR and report analysis.
       VLLM_SERVER_DEV_MODE: '1'
@@ -145,9 +170,6 @@ services:
       - paddleocr_paddlex:/home/paddleocr/.paddlex
     expose:
       - '8118'
-    gpus: all
-    shm_size: 32gb
-    ipc: host
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8118/health || exit 1"]
       interval: 10s
@@ -160,11 +182,7 @@ services:
     <<: *paddleocr-worker-base
     restart: "no"
     command: ["python", "/workspace/paddleocr_vl_service/preflight.py"]
-    depends_on:
-      redis:
-        condition: service_healthy
-      paddleocr-vlm-server:
-        condition: service_healthy
+    depends_on: *paddleocr-inference-dependencies
     environment:
       <<: *paddleocr-worker-env
       PADDLEOCR_WORKER_ID: paddleocr-model-init
@@ -174,13 +192,10 @@ services:
   # 两个 worker 并行处理页批次，并共享独立的 vLLM 服务。
   paddleocr-worker-1:
     <<: *paddleocr-worker-base
-    depends_on:
-      redis:
-        condition: service_healthy
+    depends_on: &paddleocr-worker-dependencies
+      <<: *paddleocr-inference-dependencies
       paddleocr-model-init:
         condition: service_completed_successfully
-      paddleocr-vlm-server:
-        condition: service_healthy
     environment:
       <<: *paddleocr-worker-env
       PADDLEOCR_WORKER_ID: paddleocr-worker-1
@@ -188,50 +203,26 @@ services:
   # 每个 worker 最多提交 16 个 VLM 请求，与 vLLM max-num-seqs=32 对齐。
   paddleocr-worker-2:
     <<: *paddleocr-worker-base
-    depends_on:
-      redis:
-        condition: service_healthy
-      paddleocr-model-init:
-        condition: service_completed_successfully
-      paddleocr-vlm-server:
-        condition: service_healthy
+    depends_on: *paddleocr-worker-dependencies
     environment:
       <<: *paddleocr-worker-env
       PADDLEOCR_WORKER_ID: paddleocr-worker-2
 
   # Validate persistent embedding/reranker caches before accepting reports.
   backend-model-init:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    image: euleresg-backend:dev
+    <<: *backend-base
     restart: "no"
     command: ["python3", "/workspace/backend/model_preflight.py"]
-    env_file:
-      - ./backend/config/.env
     environment:
-      PYTHONPATH: /workspace/backend/src
-      HF_HOME: /root/.cache/huggingface
-      HF_ENDPOINT: https://huggingface.co
-      HF_HUB_DISABLE_XET: '1'
-      HF_HUB_ENABLE_HF_TRANSFER: '0'
-      HF_HUB_DOWNLOAD_TIMEOUT: '1200'
-      HF_HUB_ETAG_TIMEOUT: '120'
+      <<: *backend-model-env
       HF_ALLOW_ONLINE: '1'
       HF_DOWNLOAD_WORKERS: '4'
-      EMBEDDING_MODEL: microsoft/harrier-oss-v1-0.6b
-      RERANK_MODEL: Qwen/Qwen3-Reranker-4B
-      HIPPO_ENABLED: ${HIPPO_ENABLED:-true}
-      HIPPO_EMBEDDING_MODEL: ${HIPPO_EMBEDDING_MODEL:-facebook/contriever}
     volumes:
       - ./backend:/workspace/backend:ro
       - hf_cache:/root/.cache/huggingface
 
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    image: euleresg-backend:dev
+    <<: [*backend-base, *gpu-runtime]
     container_name: euleresg-backend-dev
     restart: unless-stopped
     # Report analysis can run for tens of minutes. Allow graceful completion
@@ -240,10 +231,8 @@ services:
     working_dir: /workspace/backend
     ports:
       - 8000:8000
-    env_file:
-      - ./backend/config/.env
     environment:
-      <<: *paddleocr-shared-env
+      <<: [*paddleocr-shared-env, *backend-model-env]
       PADDLEOCR_TASK_POLL_INTERVAL: '2.0'
       APP_ACCESS_LOG: ${APP_ACCESS_LOG:-false}
       APP_SLOW_REQUEST_MS: ${APP_SLOW_REQUEST_MS:-2000}
@@ -291,16 +280,13 @@ services:
       PADDLEOCR_VLM_SLEEP_TIMEOUT_SECONDS: '120'
       PADDLEOCR_VLM_WAKE_TIMEOUT_SECONDS: '180'
 
-      PYTHONPATH: /workspace/backend/src
       PYTHONUNBUFFERED: '1'
 
       BACKEND_MODEL_LAZY_LOAD: 'true'
       BACKEND_UNLOAD_AFTER_TASK: 'true'
       HF_ALLOW_ONLINE: '0'
-      EMBEDDING_MODEL: microsoft/harrier-oss-v1-0.6b
       EMBEDDING_MODEL_DTYPE: float16
       LOCAL_EMBEDDINGS_DEVICE: cuda
-      RERANK_MODEL: Qwen/Qwen3-Reranker-4B
       RERANK_MODEL_DTYPE: float16
       LOCAL_RERANKER_DEVICE: cuda
       LOCAL_RERANKER_TOP_K: '46'
@@ -311,19 +297,11 @@ services:
       LOCAL_RERANKER_MAX_INSTRUCTION_CHARS: '1200'
       # "model" resolves to Qwen3-Reranker-4B max_position_embeddings (40960).
       LOCAL_RERANKER_MAX_LENGTH: 'model'
-      HIPPO_ENABLED: ${HIPPO_ENABLED:-true}
-      HIPPO_EMBEDDING_MODEL: ${HIPPO_EMBEDDING_MODEL:-facebook/contriever}
       HIPPO_WARM_INDEX_IN_BACKGROUND: ${HIPPO_WARM_INDEX_IN_BACKGROUND:-true}
       HIPPO_MAX_CACHED_INDEXES: ${HIPPO_MAX_CACHED_INDEXES:-1}
 
       WATCHFILES_FORCE_POLLING: 'true'
       WATCHFILES_POLL_INTERVAL: '8.0'
-      HF_ENDPOINT: https://huggingface.co
-      HF_HOME: /root/.cache/huggingface
-      HF_HUB_DISABLE_XET: '1'
-      HF_HUB_ENABLE_HF_TRANSFER: '0'
-      HF_HUB_DOWNLOAD_TIMEOUT: '1200'
-      HF_HUB_ETAG_TIMEOUT: '120'
     volumes:
       - ./backend:/workspace/backend
       - ./uploads:/workspace/uploads
@@ -351,12 +329,7 @@ services:
         condition: service_started
       backend-model-init:
         condition: service_completed_successfully
-    gpus: all
-    shm_size: 32gb
-    ipc: host
-    ulimits:
-      memlock: -1
-      stack: 67108864
+    ulimits: *gpu-process-ulimits
 
   frontend:
     build:

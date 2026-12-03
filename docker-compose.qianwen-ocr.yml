@@ -1,10 +1,9 @@
 services:
   backend-model-init:
-    environment:
+    environment: &qianwen-ocr-env
       REPORT_OCR_PROVIDER: qianwen
   backend:
-    environment:
-      REPORT_OCR_PROVIDER: qianwen
+    environment: *qianwen-ocr-env
     depends_on: !override
       redis:
         condition: service_healthy
